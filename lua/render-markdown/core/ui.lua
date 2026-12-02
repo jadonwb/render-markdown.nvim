@@ -15,6 +15,23 @@ M.ns = vim.api.nvim_create_namespace('render-markdown.nvim')
 ---@type table<integer, render.md.Decorator>
 M.cache = {}
 
+---@private
+---@type string?
+M.saved_guicursor = nil
+
+---@param active boolean
+local function set_virtual_cursor_shape(active)
+    if active then
+        if not M.saved_guicursor then
+            M.saved_guicursor = vim.o.guicursor
+            vim.o.guicursor = 'n-v-c-sm:hor20,i-ci-ve:ver25,r-cr-o:hor20'
+        end
+    elseif M.saved_guicursor then
+        vim.o.guicursor = M.saved_guicursor
+        M.saved_guicursor = nil
+    end
+end
+
 ---called from state on setup
 function M.setup()
     -- clear marks and reset cache
@@ -91,6 +108,19 @@ function Updater:changed()
 end
 
 ---@private
+---@return boolean
+function Updater:table_wrap_stays_rendered()
+    local ignore_tb = self.config.anti_conceal.ignore.table_border
+    if not self.config.anti_conceal.enabled then
+        return true
+    end
+    if env.mode.is(self.mode, self.config.anti_conceal.disabled_modes) then
+        return true
+    end
+    return ignore_tb ~= nil and env.mode.is(self.mode, ignore_tb)
+end
+
+---@private
 function Updater:run()
     if not env.valid(self.buf, self.win) then
         return
@@ -116,6 +146,7 @@ end
 
 ---@private
 function Updater:clear()
+    set_virtual_cursor_shape(false)
     self.decorator:clear(M.ns)
     vim.api.nvim_buf_clear_namespace(self.buf, M.ns, 0, -1)
     state.on.clear({ buf = self.buf, win = self.win })
@@ -261,28 +292,21 @@ end
 function Updater:update_table_cursor()
     local wraps = self.decorator:table_wrap_map()
     if not next(wraps) then
+        set_virtual_cursor_shape(false)
         return
     end
+    local stays_rendered = self:table_wrap_stays_rendered()
     local cur_row, cur_col = nil, nil ---@type integer?, integer?
-    if env.win.current() == self.win and env.buf.current() == self.buf then
+    if
+        stays_rendered
+        and env.win.current() == self.win
+        and env.buf.current() == self.buf
+    then
         local pos = vim.api.nvim_win_get_cursor(self.win)
         cur_row, cur_col = pos[1] - 1, pos[2]
     end
 
-    -- Keep concealcursor active in insert mode only while on a wrapped table
-    -- row when table_border is configured to stay rendered in insert mode.
-    local cc = self.config.win_options.concealcursor
-    local ignore_tb = self.config.anti_conceal.ignore.table_border
-    if cc and ignore_tb and env.mode.is('i', ignore_tb) then
-        local base = type(cc.rendered) == 'string' and cc.rendered or ''
-        local on_wrapped = cur_row ~= nil and wraps[cur_row] ~= nil
-        if on_wrapped and not base:find('i', 1, true) then
-            env.win.set(self.win, 'concealcursor', base .. 'i')
-        else
-            env.win.set(self.win, 'concealcursor', cc.rendered)
-        end
-    end
-
+    local virtual_active = false
     for row, extmark in pairs(wraps) do
         local mark = extmark:get()
         local virt_lines = mark.opts.virt_lines
@@ -296,6 +320,7 @@ function Updater:update_table_cursor()
                 end
             end
             if line_idx and target_vcol and virt_lines[line_idx] then
+                virtual_active = true
                 local updated = {} ---@type render.md.mark.Line[]
                 for i, line in ipairs(virt_lines) do
                     if i == line_idx then
@@ -317,6 +342,7 @@ function Updater:update_table_cursor()
             extmark:reset_virt_lines(M.ns, self.buf)
         end
     end
+    set_virtual_cursor_shape(virtual_active)
 end
 
 ---@private
