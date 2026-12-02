@@ -43,6 +43,14 @@ local str = require('render-markdown.lib.str')
 ---@field text string
 ---@field highlight render.md.mark.Hl
 ---@field width integer
+---@field start_col? integer
+---@field end_col? integer
+---@field inline? boolean
+
+---@class render.md.table.Fragment
+---@field line render.md.mark.Line
+---@field units render.md.table.Unit[]
+---@field width integer
 
 ---@class render.md.parser.Table
 ---@field private context render.md.request.Context
@@ -180,14 +188,13 @@ function Parser:parse(root, marks)
                 local node = cell.node
                 local left = str.spaces('start', node.text)
                 local right = str.spaces('end', node.text)
-                local line = display.line(self.context, {
+                cell.units = display.units(self.context, {
                     start_row = node.start_row,
                     end_row = node.end_row,
                     start_col = node.start_col + left,
                     end_col = node.end_col - right,
                     text = node.text:sub(left + 1, #node.text - right),
                 })
-                cell.units = Parser.units(line)
 
                 local width, smallest = Parser.measure(cell.units)
                 desired[i] = math.max(desired[i], 2 * padding + width)
@@ -514,9 +521,9 @@ end
 
 ---@param units render.md.table.Unit[]
 ---@param width integer
----@return render.md.mark.Line[]
-function Parser.wrap(units, width)
-    local result = {} ---@type render.md.mark.Line[]
+---@return render.md.table.Fragment[]
+function Parser.wrap_fragments(units, width)
+    local result = {} ---@type render.md.table.Fragment[]
     local first = 1
     while first <= #units do
         local last = first - 1
@@ -541,8 +548,12 @@ function Parser.wrap(units, width)
             next_unit = space + 1
         end
         local line = {} ---@type render.md.mark.Line
+        local frag_units = {} ---@type render.md.table.Unit[]
+        local frag_width = 0
         for i = first, last do
             local unit = units[i]
+            frag_units[#frag_units + 1] = unit
+            frag_width = frag_width + unit.width
             local previous = line[#line]
             if previous and vim.deep_equal(previous[2], unit.highlight) then
                 previous[1] = previous[1] .. unit.text
@@ -550,13 +561,32 @@ function Parser.wrap(units, width)
                 line[#line + 1] = { unit.text, unit.highlight }
             end
         end
-        result[#result + 1] = line
+        result[#result + 1] = {
+            line = line,
+            units = frag_units,
+            width = frag_width,
+        }
         first = next_unit
         while first <= #units and str.whitespace(units[first].text) do
             first = first + 1 ---@type integer
         end
     end
-    return #result > 0 and result or { {} }
+    if #result == 0 then
+        return { { line = {}, units = {}, width = 0 } }
+    end
+    return result
+end
+
+---@param units render.md.table.Unit[]
+---@param width integer
+---@return render.md.mark.Line[]
+function Parser.wrap(units, width)
+    local fragments = Parser.wrap_fragments(units, width)
+    local result = {} ---@type render.md.mark.Line[]
+    for _, fragment in ipairs(fragments) do
+        result[#result + 1] = fragment.line
+    end
+    return result
 end
 
 ---@param line render.md.mark.Line

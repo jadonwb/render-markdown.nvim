@@ -4,6 +4,7 @@ local env = require('render-markdown.lib.env')
 local iter = require('render-markdown.lib.iter')
 local log = require('render-markdown.core.log')
 local state = require('render-markdown.state')
+local str = require('render-markdown.lib.str')
 
 ---@class render.md.Ui
 local M = {}
@@ -166,13 +167,156 @@ function Updater:parse(callback)
     end
 end
 
+---@param line render.md.mark.Line
+---@param target_vcol integer
+---@param cursor_hl string
+---@return render.md.mark.Line
+local function highlight_virt_line(line, target_vcol, cursor_hl)
+    local result = {} ---@type render.md.mark.Line
+    local vcol = 0
+    local applied = false
+    for _, chunk in ipairs(line) do
+        local text, hl = chunk[1], chunk[2]
+        local w = str.width(text)
+        if not applied and target_vcol >= vcol and target_vcol < vcol + w then
+            local before = {}
+            local after = {}
+            local cur = vcol
+            for _, char in ipairs(str.chars(text)) do
+                local cw = str.width(char)
+                if
+                    not applied
+                    and target_vcol >= cur
+                    and target_vcol < cur + math.max(cw, 1)
+                then
+                    if #before > 0 then
+                        result[#result + 1] = { table.concat(before), hl }
+                    end
+                    result[#result + 1] = { char, cursor_hl }
+                    applied = true
+                elseif not applied then
+                    before[#before + 1] = char
+                else
+                    after[#after + 1] = char
+                end
+                cur = cur + cw
+            end
+            if #after > 0 then
+                result[#result + 1] = { table.concat(after), hl }
+            end
+        else
+            result[#result + 1] = chunk
+        end
+        vcol = vcol + w
+    end
+    return result
+end
+
+---@param cell render.md.table.WrapCell
+---@param cur_col integer
+---@return integer?, integer?
+local function find_virtual_cursor(cell, cur_col)
+    if cur_col < cell.overflow_start or cur_col >= cell.overflow_end then
+        return nil, nil
+    end
+    local prev_frag = nil ---@type render.md.table.WrapFragment?
+    local prev_end_vcol = nil ---@type integer?
+    for _, frag in ipairs(cell.fragments) do
+        local vcol = frag.vcol_offset
+        local frag_first_col = nil ---@type integer?
+        for _, unit in ipairs(frag.units) do
+            if unit.start_col and unit.end_col and not unit.inline then
+                if not frag_first_col then
+                    frag_first_col = unit.start_col
+                end
+                if cur_col >= unit.start_col and cur_col < unit.end_col then
+                    return frag.virt_line_idx, vcol
+                end
+            end
+            vcol = vcol + unit.width
+        end
+        if frag_first_col and cur_col < frag_first_col then
+            return frag.virt_line_idx, frag.vcol_offset
+        end
+        prev_frag = frag
+        prev_end_vcol = vcol
+    end
+    if prev_frag and prev_end_vcol then
+        return prev_frag.virt_line_idx, prev_end_vcol
+    end
+    return nil, nil
+end
+
 ---@private
 function Updater:display()
     local range = self:hidden()
     self.decorator:display(M.ns, function(extmark)
         return self:hide(extmark, range)
     end)
+    self:update_table_cursor()
     state.on.render({ buf = self.buf, win = self.win })
+end
+
+---@private
+function Updater:update_table_cursor()
+    local wraps = self.decorator:table_wrap_map()
+    if not next(wraps) then
+        return
+    end
+    local cur_row, cur_col = nil, nil ---@type integer?, integer?
+    if env.win.current() == self.win and env.buf.current() == self.buf then
+        local pos = vim.api.nvim_win_get_cursor(self.win)
+        cur_row, cur_col = pos[1] - 1, pos[2]
+    end
+
+    -- Keep concealcursor active in insert mode only while on a wrapped table
+    -- row when table_border is configured to stay rendered in insert mode.
+    local cc = self.config.win_options.concealcursor
+    local ignore_tb = self.config.anti_conceal.ignore.table_border
+    if cc and ignore_tb and env.mode.is('i', ignore_tb) then
+        local base = type(cc.rendered) == 'string' and cc.rendered or ''
+        local on_wrapped = cur_row ~= nil and wraps[cur_row] ~= nil
+        if on_wrapped and not base:find('i', 1, true) then
+            env.win.set(self.win, 'concealcursor', base .. 'i')
+        else
+            env.win.set(self.win, 'concealcursor', cc.rendered)
+        end
+    end
+
+    for row, extmark in pairs(wraps) do
+        local mark = extmark:get()
+        local virt_lines = mark.opts.virt_lines
+        local meta = mark.table_wrap
+        if virt_lines and meta and row == cur_row and cur_col then
+            local line_idx, target_vcol = nil, nil
+            for _, cell in ipairs(meta.cells) do
+                line_idx, target_vcol = find_virtual_cursor(cell, cur_col)
+                if line_idx and target_vcol then
+                    break
+                end
+            end
+            if line_idx and target_vcol and virt_lines[line_idx] then
+                local updated = {} ---@type render.md.mark.Line[]
+                for i, line in ipairs(virt_lines) do
+                    if i == line_idx then
+                        updated[i] = highlight_virt_line(
+                            line,
+                            target_vcol,
+                            'RenderMarkdownTableCursor'
+                        )
+                    else
+                        updated[i] = line
+                    end
+                end
+                local key = ('%d:%d'):format(line_idx, target_vcol)
+                extmark:set_virt_lines(M.ns, self.buf, updated, key)
+            else
+                extmark:reset_virt_lines(M.ns, self.buf)
+            end
+        else
+            extmark:reset_virt_lines(M.ns, self.buf)
+        end
+    end
 end
 
 ---@private
@@ -218,6 +362,36 @@ function Updater:hide(extmark, range)
     local show = env.mode.join(self.config.render_modes, mark.modes)
     if not env.mode.is(self.mode, show) then
         return true
+    end
+
+    -- inline marks inside a wrapped table cell's concealed overflow are already
+    -- rendered in virt_lines; hide them on the real line so inline virt_text
+    -- does not leak through the conceal. Keep fragment-1 inline marks visible
+    -- while the wrapped row stays rendered so column widths stay aligned.
+    if mark.conceal ~= 'table_border' then
+        local wrap_extmark = self.decorator:table_wrap(mark.start_row)
+        if wrap_extmark then
+            local wrap_mark = wrap_extmark:get()
+            local wrap_show =
+                env.mode.join(self.config.render_modes, wrap_mark.modes)
+            local wrap_visible = env.mode.is(self.mode, wrap_show)
+            if wrap_visible and wrap_extmark:overlaps(range) then
+                local ignore_tb = self.config.anti_conceal.ignore.table_border
+                wrap_visible = ignore_tb ~= nil
+                    and env.mode.is(self.mode, ignore_tb)
+            end
+            if wrap_visible and wrap_mark.table_wrap then
+                for _, cell in ipairs(wrap_mark.table_wrap.cells) do
+                    if
+                        mark.start_col >= cell.overflow_start
+                        and mark.start_col < cell.overflow_end
+                    then
+                        return true
+                    end
+                end
+                return false
+            end
+        end
     end
 
     -- does not overlap with hidden range -> show

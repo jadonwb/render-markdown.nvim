@@ -85,6 +85,11 @@ function M.init()
         default = true,
     })
 
+    vim.api.nvim_set_hl(0, M.prefix .. 'TableCursor', {
+        reverse = true,
+        default = true,
+    })
+
     -- reload generated colors on color scheme change
     vim.api.nvim_create_autocmd('ColorScheme', {
         group = vim.api.nvim_create_augroup('RenderMarkdownColors', {}),
