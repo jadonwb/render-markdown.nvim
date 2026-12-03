@@ -90,6 +90,22 @@ function M.init()
         default = true,
     })
 
+    vim.api.nvim_set_hl(0, M.prefix .. 'TableFocus', {
+        link = 'Visual',
+        default = true,
+    })
+
+    vim.api.nvim_set_hl(0, M.prefix .. 'TableEdit', {
+        link = 'CursorLine',
+        default = true,
+    })
+
+    vim.api.nvim_set_hl(0, M.prefix .. 'HiddenCursor', {
+        blend = 100,
+        nocombine = true,
+        default = true,
+    })
+
     -- reload generated colors on color scheme change
     vim.api.nvim_create_autocmd('ColorScheme', {
         group = vim.api.nvim_create_augroup('RenderMarkdownColors', {}),

@@ -30,6 +30,15 @@ end
 function Render:run()
     self:delimiter()
 
+    if
+        self.config.interactive
+        and self.data.layout.wrap
+        and self.config.cell ~= 'overlay'
+    then
+        self:run_interactive()
+        return
+    end
+
     for i, row in ipairs(self.data.rows) do
         local lines = nil ---@type render.md.mark.Line[]?
         local inline_wrap = false
@@ -79,7 +88,23 @@ function Render:delimiter()
     local delimiter = self:border_line('body', { delimiter = true })
 
     local line = self:line()
-    if replace then
+    if self.config.interactive and self.data.layout.wrap then
+        line:extend(self.data.prefixes[delim.start_row])
+        line:extend(delimiter)
+        local _, raw = delim:line('first', 0)
+        local raw_len = raw and #raw or delim.end_col
+        if raw_len > 0 then
+            self.marks:add(self.config, 'table_border', delim.start_row, 0, {
+                priority = 200,
+                end_col = raw_len,
+                conceal = '',
+            })
+        end
+        self.marks:add(self.config, 'table_border', delim.start_row, raw_len, {
+            virt_text = line:get(),
+            virt_text_pos = 'inline',
+        })
+    elseif replace then
         line:extend(self.data.prefixes[delim.start_row])
         line:extend(delimiter)
         self.marks:replace(self.config, delim, { line:get() })
@@ -91,6 +116,142 @@ function Render:delimiter()
             virt_text = line:get(),
             virt_text_pos = 'overlay',
         })
+    end
+end
+
+---@class render.md.table.TableMeta
+---@field start_row integer
+---@field end_row integer
+---@field delim_row integer
+---@field padding integer
+---@field cols render.md.table.MetaCol[]
+---@field rows render.md.table.MetaRow[]
+
+---@class render.md.table.MetaCol
+---@field width integer
+---@field alignment render.md.table.col.Alignment
+---@field screen_col integer
+---@field box_start integer
+---@field box_end integer
+
+---@class render.md.table.MetaRow
+---@field lnum integer
+---@field is_header boolean
+---@field height integer
+---@field cells render.md.table.MetaCell[]
+
+---@class render.md.table.MetaCell
+---@field pipe_left_end integer
+---@field pipe_right_start integer
+---@field raw_text string
+
+---@class render.md.table.RowMeta
+---@field table_meta render.md.table.TableMeta
+---@field row_idx integer
+---@field height integer
+---@field kind 'first'|'rest'
+
+---@private
+function Render:run_interactive()
+    local padding = self.config.padding
+    local icon_w = str.width(self.config.border[10])
+    local first_row = self.data.rows[1]
+    local last_row = self.data.rows[#self.data.rows]
+    local prefix = self.data.prefixes[first_row.node.start_row] or {}
+    local prefix_w = str.line_width(prefix)
+
+    local meta_cols = {} ---@type render.md.table.MetaCol[]
+    local x = prefix_w + icon_w
+    for _, col in ipairs(self.data.cols) do
+        meta_cols[#meta_cols + 1] = {
+            width = col.width,
+            alignment = col.alignment,
+            screen_col = x + padding,
+            box_start = x,
+            box_end = x + col.width,
+        }
+        x = x + col.width + icon_w
+    end
+
+    ---@type render.md.table.TableMeta
+    local table_meta = {
+        start_row = first_row.node.start_row,
+        end_row = last_row.node.start_row,
+        delim_row = self.data.delim.start_row,
+        padding = padding,
+        cols = meta_cols,
+        rows = {},
+    }
+
+    for i, row in ipairs(self.data.rows) do
+        local lines = self:wrapped_row(row)
+        local content_height = #lines
+        local lnum = row.node.start_row
+        local _, raw = row.node:line('first', 0)
+        local raw_len = raw and #raw or row.node.end_col
+
+        local meta_cells = {} ---@type render.md.table.MetaCell[]
+        for ci, cell in ipairs(row.cells) do
+            local left_end = row.pipes[ci].end_col
+            local right_start = row.pipes[ci + 1].start_col
+            local raw_cell = raw and raw:sub(left_end + 1, right_start) or cell.node.text
+            meta_cells[#meta_cells + 1] = {
+                pipe_left_end = left_end,
+                pipe_right_start = right_start,
+                raw_text = vim.trim(raw_cell),
+            }
+        end
+        table_meta.rows[i] = {
+            lnum = lnum,
+            is_header = row.node.type == 'pipe_table_header',
+            height = content_height,
+            cells = meta_cells,
+        }
+
+        if raw_len > 0 then
+            self.marks:add(self.config, 'table_border', lnum, 0, {
+                priority = 200,
+                end_col = raw_len,
+                conceal = '',
+            })
+        end
+
+        self.marks:table_row(self.config, lnum, raw_len, {
+            virt_text = lines[1],
+            virt_text_pos = 'inline',
+        }, {
+            table_meta = table_meta,
+            row_idx = i,
+            height = content_height,
+            kind = 'first',
+        })
+
+        local rest = {} ---@type render.md.mark.Line[]
+        for f = 2, content_height do
+            rest[#rest + 1] = lines[f]
+        end
+
+        if self.data.layout.valid and self:border_equal(row) then
+            if i == 1 and self.config.border_enabled then
+                self:border_row(row, 'above', nil)
+            elseif i == #self.data.rows and self.config.border_enabled then
+                self:border_row(row, 'below', rest)
+            elseif i > 1 and i < #self.data.rows and self.config.grid then
+                self:border_row(row, 'body', rest)
+            end
+        end
+
+        if #rest > 0 then
+            self.marks:table_row(self.config, lnum, 0, {
+                virt_lines = rest,
+                virt_lines_above = false,
+            }, {
+                table_meta = table_meta,
+                row_idx = i,
+                height = content_height,
+                kind = 'rest',
+            })
+        end
     end
 end
 

@@ -1,0 +1,259 @@
+-- Anchored multi-line floating editor for interactive table cells.
+--
+-- Adapted from markdown-pipetable.nvim (MIT License, Copyright (c) 2026 Dominic Lee)
+-- and extended for wrapped multi-line cells in render-markdown.nvim.
+
+local M = {}
+
+---@param text string
+---@param width integer
+---@return integer
+local function wrapped_height(text, width)
+    if width <= 0 then
+        return 1
+    end
+    local total = 0
+    for line in (text .. '\n'):gmatch('(.-)\n') do
+        local w = vim.fn.strdisplaywidth(line)
+        total = total + math.max(1, math.ceil(w / width))
+    end
+    return math.max(1, total)
+end
+
+---@param text string
+---@return string
+local function escape_cell(text)
+    -- Collapse newlines to spaces and escape unescaped pipes.
+    local one_line = vim.trim(text:gsub('\r?\n', ' '))
+    return one_line:gsub('([^\\])|', '%1\\|'):gsub('^|', '\\|')
+end
+
+---@param buf integer
+---@param st render.md.table.State
+local function back_to_navigate(buf, st)
+    vim.cmd('stopinsert')
+    st.mode = 'navigate'
+    local nav = require('render-markdown.table')
+    nav.hide_cursor(st)
+    local win = nav.win_for(buf)
+    if win and vim.api.nvim_win_is_valid(win) then
+        vim.api.nvim_set_current_win(win)
+        if st.active then
+            st.internal_move = true
+            vim.api.nvim_win_set_cursor(win, { st.active.lnum + 1, 0 })
+        end
+    end
+end
+
+---@param buf integer
+---@param start_mode 'normal'|'insert_start'|'insert_end'|'change'
+function M.open(buf, start_mode)
+    local nav = require('render-markdown.table')
+    local st = nav.peek(buf)
+    if not st or not st.active then
+        return
+    end
+    local tbl, ri = nav.find_row(st.tables, st.active.lnum)
+    if not tbl or not ri then
+        return
+    end
+    local row = tbl.rows[ri]
+    local cell = row.cells[st.active.col]
+    local col_meta = tbl.cols[st.active.col]
+    if not cell or not col_meta then
+        return
+    end
+    local win = nav.win_for(buf)
+    if not win then
+        return
+    end
+
+    local value = start_mode == 'change' and '' or cell.raw_text
+    local width = math.max(10, col_meta.width - 2 * tbl.padding)
+    local max_w = math.max(10, vim.api.nvim_win_get_width(win) - col_meta.screen_col - 2)
+    width = math.min(width, max_w)
+    local height = math.max(row.height, wrapped_height(value, width))
+
+    local ebuf = vim.api.nvim_create_buf(false, true)
+    vim.bo[ebuf].bufhidden = 'wipe'
+    vim.bo[ebuf].filetype = 'markdown'
+    vim.api.nvim_buf_set_lines(ebuf, 0, -1, false, { value })
+
+    -- Disable render-markdown inside the scratch cell editor so raw syntax is visible.
+    local ok_state, rm_state = pcall(require, 'render-markdown.state')
+    if ok_state then
+        rm_state.get(ebuf, { enabled = false })
+    end
+
+    st.mode = 'edit'
+    st.edit = {
+        ebuf = ebuf,
+        lnum = row.lnum,
+        row_idx = ri,
+        col = st.active.col,
+        orig = cell.raw_text,
+        width = width,
+        min_height = row.height,
+    }
+
+    local ewin = vim.api.nvim_open_win(ebuf, true, {
+        relative = 'cursor',
+        row = 0,
+        col = col_meta.screen_col,
+        width = width,
+        height = height,
+        style = 'minimal',
+        border = 'none',
+    })
+    st.edit.ewin = ewin
+    vim.wo[ewin].wrap = true
+    vim.wo[ewin].linebreak = true
+    vim.wo[ewin].conceallevel = 0
+    vim.wo[ewin].winhighlight = 'Normal:RenderMarkdownTableEdit'
+    nav.show_cursor(st)
+
+    local function sync_height()
+        if not st.edit or st.edit.ewin ~= ewin or not vim.api.nvim_win_is_valid(ewin) then
+            return
+        end
+        local lines = vim.api.nvim_buf_get_lines(ebuf, 0, -1, false)
+        local text = table.concat(lines, '\n')
+        local h = math.max(st.edit.min_height, wrapped_height(text, st.edit.width))
+        vim.api.nvim_win_set_height(ewin, math.min(h, 12))
+    end
+
+    vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+        buffer = ebuf,
+        callback = sync_height,
+    })
+
+    local kopts = { buffer = ebuf, nowait = true, silent = true }
+    vim.keymap.set({ 'n', 'i' }, '<CR>', function()
+        M.commit(buf, 0)
+    end, kopts)
+    vim.keymap.set({ 'n', 'i' }, '<Tab>', function()
+        M.commit(buf, 1)
+    end, kopts)
+    vim.keymap.set({ 'n', 'i' }, '<S-Tab>', function()
+        M.commit(buf, -1)
+    end, kopts)
+    vim.keymap.set('n', '<Esc>', function()
+        M.commit(buf, 0)
+    end, kopts)
+    vim.keymap.set('n', 'q', function()
+        M.cancel(buf)
+    end, kopts)
+
+    vim.api.nvim_create_autocmd('WinClosed', {
+        pattern = tostring(ewin),
+        once = true,
+        callback = function()
+            if st.edit and st.edit.ewin == ewin then
+                M.cancel(buf)
+            end
+        end,
+    })
+
+    if start_mode == 'insert_end' or start_mode == 'change' then
+        vim.cmd('startinsert!')
+    elseif start_mode == 'insert_start' then
+        vim.api.nvim_win_set_cursor(ewin, { 1, 0 })
+        vim.cmd('startinsert')
+    end
+end
+
+---@param buf integer
+---@param step integer 0 = stay, 1 = next cell, -1 = prev cell
+function M.commit(buf, step)
+    local nav = require('render-markdown.table')
+    local st = nav.peek(buf)
+    if not st or not st.edit then
+        return
+    end
+    local ed = st.edit
+    st.edit = nil
+
+    local lines = vim.api.nvim_buf_is_valid(ed.ebuf)
+            and vim.api.nvim_buf_get_lines(ed.ebuf, 0, -1, false)
+        or { ed.orig }
+    local new_val = escape_cell(table.concat(lines, ' '))
+
+    if ed.ewin and vim.api.nvim_win_is_valid(ed.ewin) then
+        pcall(vim.api.nvim_win_close, ed.ewin, true)
+    end
+
+    local tbl, ri = nav.find_row(st.tables, ed.lnum)
+    if tbl and ri then
+        local row = tbl.rows[ri]
+        local cell = row.cells[ed.col]
+        if cell and new_val ~= ed.orig then
+            local replacement = new_val == '' and '  ' or (' ' .. new_val .. ' ')
+            local was_mod = vim.bo[buf].modifiable
+            vim.bo[buf].modifiable = true
+            vim.api.nvim_buf_set_text(
+                buf,
+                ed.lnum,
+                cell.pipe_left_end,
+                ed.lnum,
+                cell.pipe_right_start,
+                { replacement }
+            )
+            vim.bo[buf].modifiable = was_mod
+        end
+    end
+
+    back_to_navigate(buf, st)
+
+    if step ~= 0 and tbl and ri then
+        local next_col = ed.col + step
+        local next_ri = ri
+        if next_col > #tbl.cols then
+            next_col = 1
+            next_ri = math.min(#tbl.rows, ri + 1)
+        elseif next_col < 1 then
+            next_col = #tbl.cols
+            next_ri = math.max(1, ri - 1)
+        end
+        st.active.col = next_col
+        st.active.lnum = tbl.rows[next_ri].lnum
+        st.last_lnum = st.active.lnum
+        local win = nav.win_for(buf)
+        if win then
+            st.internal_move = true
+            vim.api.nvim_win_set_cursor(win, { st.active.lnum + 1, 0 })
+        end
+    end
+
+    local win = nav.win_for(buf)
+    if win then
+        nav.force_refresh(buf, win)
+        if step ~= 0 then
+            vim.schedule(function()
+                if st.mode == 'navigate' then
+                    M.open(buf, 'insert_end')
+                end
+            end)
+        end
+    end
+end
+
+---@param buf integer
+function M.cancel(buf)
+    local nav = require('render-markdown.table')
+    local st = nav.peek(buf)
+    if not st or not st.edit then
+        return
+    end
+    local ed = st.edit
+    st.edit = nil
+    if ed.ewin and vim.api.nvim_win_is_valid(ed.ewin) then
+        pcall(vim.api.nvim_win_close, ed.ewin, true)
+    end
+    back_to_navigate(buf, st)
+    local win = nav.win_for(buf)
+    if win then
+        nav.refresh(buf, win)
+    end
+end
+
+return M

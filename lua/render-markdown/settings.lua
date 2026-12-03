@@ -1644,6 +1644,7 @@ M.pipe_table = {}
 ---@field cell render.md.table.Cell
 ---@field wrap boolean
 ---@field grid boolean
+---@field interactive boolean
 ---@field cell_offset fun(ctx: render.md.table.cell.Context): integer
 ---@field padding integer
 ---@field min_width integer
@@ -1708,6 +1709,8 @@ M.pipe_table.default = {
     wrap = true,
     -- Draw a horizontal line between every body row.
     grid = false,
+    -- Enable modal cell navigation and floating cell editor on pipe tables.
+    interactive = false,
     -- Adjust the computed width of table cells using custom logic.
     cell_offset = function()
         return 0
@@ -1757,6 +1760,7 @@ function M.pipe_table.schema()
         cell = { enum = M.pipe_table.cell },
         wrap = { type = 'boolean' },
         grid = { type = 'boolean' },
+        interactive = { type = 'boolean' },
         cell_offset = { type = 'function' },
         padding = { type = 'number' },
         min_width = { type = 'number' },

@@ -116,6 +116,13 @@ function M.attach(buf)
         group = M.group,
         buffer = buf,
         callback = function(args)
+            if args.event == 'BufLeave' then
+                local table_nav = require('render-markdown.table')
+                local st = table_nav.peek(buf)
+                if st and st.mode == 'navigate' then
+                    table_nav.exit(buf, false)
+                end
+            end
             if not state.get(buf).enabled then
                 return
             end

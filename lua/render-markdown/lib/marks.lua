@@ -9,6 +9,7 @@ local log = require('render-markdown.core.log')
 ---@field opts render.md.mark.Opts
 ---@field replace? render.md.mark.Line[]
 ---@field table_wrap? render.md.table.WrapMeta
+---@field table_row? render.md.table.RowMeta
 
 ---@alias render.md.mark.Conceal boolean|render.md.Element
 
@@ -105,6 +106,21 @@ function Marks:table_wrap(config, node, lines, table_wrap)
             virt_lines_above = false,
         },
         table_wrap = table_wrap,
+    })
+end
+
+---@param config render.md.base.Config
+---@param row integer
+---@param col integer
+---@param opts render.md.mark.Opts
+---@param table_row render.md.table.RowMeta
+function Marks:table_row(config, row, col, opts, table_row)
+    self:insert(config, {
+        conceal = 'table_border',
+        start_row = row,
+        start_col = col,
+        opts = opts,
+        table_row = table_row,
     })
 end
 

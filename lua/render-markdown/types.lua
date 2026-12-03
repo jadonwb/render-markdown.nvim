@@ -289,6 +289,7 @@
 ---@field cell? render.md.table.Cell
 ---@field wrap? boolean
 ---@field grid? boolean
+---@field interactive? boolean
 ---@field cell_offset? fun(ctx: render.md.table.cell.Context): integer
 ---@field padding? integer
 ---@field min_width? integer

@@ -1,0 +1,475 @@
+-- Interactive modal table navigation and editing controller.
+--
+-- Adapted from markdown-pipetable.nvim (MIT License, Copyright (c) 2026 Dominic Lee)
+-- and integrated with render-markdown.nvim's multi-line wrapped table layout.
+
+---@class render.md.table.Active
+---@field lnum integer 0-based buffer row of focused table row
+---@field col integer 1-based column index
+---@field table_start integer 0-based start_row of focused table
+
+---@class render.md.table.State
+---@field mode 'inactive'|'navigate'|'edit'
+---@field active? render.md.table.Active
+---@field tables render.md.table.TableMeta[]
+---@field saved table
+---@field edit? table
+---@field internal_move boolean
+---@field suppressed_start? integer
+---@field last_lnum? integer
+---@field yanked_row? string
+
+local M = {}
+
+---@private
+---@type table<integer, render.md.table.State>
+M.states = {}
+
+---@param buf integer
+---@return render.md.table.State
+function M.get(buf)
+    local st = M.states[buf]
+    if not st then
+        st = {
+            mode = 'inactive',
+            active = nil,
+            tables = {},
+            saved = {},
+            edit = nil,
+            internal_move = false,
+            suppressed_start = nil,
+            last_lnum = nil,
+            yanked_row = nil,
+        }
+        M.states[buf] = st
+    end
+    return st
+end
+
+---@param buf integer
+---@return render.md.table.State?
+function M.peek(buf)
+    return M.states[buf]
+end
+
+---@param buf integer
+---@return render.md.table.Active?
+function M.get_active(buf)
+    local st = M.states[buf]
+    if st and st.mode ~= 'inactive' then
+        return st.active
+    end
+    return nil
+end
+
+---@param buf integer
+---@return boolean
+function M.is_active(buf)
+    local st = M.states[buf]
+    return st ~= nil and st.mode ~= 'inactive'
+end
+
+---@param buf integer
+---@param tables render.md.table.TableMeta[]
+function M.set_tables(buf, tables)
+    local st = M.get(buf)
+    st.tables = tables
+    if st.active then
+        local tbl, row_idx = M.find_row(st.tables, st.active.lnum)
+        if tbl and row_idx then
+            st.active.table_start = tbl.start_row
+            st.active.col = math.max(1, math.min(st.active.col, #tbl.cols))
+        end
+    end
+end
+
+---@param tables render.md.table.TableMeta[]
+---@param lnum integer 0-based
+---@return render.md.table.TableMeta?, integer?
+function M.find_table(tables, lnum)
+    for i, tbl in ipairs(tables) do
+        if lnum >= tbl.start_row and lnum <= tbl.end_row then
+            return tbl, i
+        end
+    end
+    return nil, nil
+end
+
+---@param tables render.md.table.TableMeta[]
+---@param lnum integer 0-based
+---@return render.md.table.TableMeta?, integer?
+function M.find_row(tables, lnum)
+    local tbl = M.find_table(tables, lnum)
+    if not tbl then
+        return nil, nil
+    end
+    for ri, row in ipairs(tbl.rows) do
+        if row.lnum == lnum then
+            return tbl, ri
+        end
+    end
+    return tbl, nil
+end
+
+---@param buf integer
+---@param win integer
+function M.refresh(buf, win)
+    local ui = require('render-markdown.core.ui')
+    ui.update(buf, win, 'TableNav', false)
+end
+
+---@param buf integer
+---@param win integer
+function M.force_refresh(buf, win)
+    local ui = require('render-markdown.core.ui')
+    ui.update(buf, win, 'TableEdit', true)
+end
+
+---@param buf integer
+---@return integer?
+function M.win_for(buf)
+    local cur = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_is_valid(cur) and vim.api.nvim_win_get_buf(cur) == buf then
+        return cur
+    end
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+            return win
+        end
+    end
+    return nil
+end
+
+---@param buf integer
+---@param st render.md.table.State
+local function install_maps(buf, st)
+    local edit = require('render-markdown.table.edit')
+    local ops = require('render-markdown.table.ops')
+
+    local maps = {
+        { 'h', function() M.move_col(buf, -1) end, 'Table: prev column' },
+        { 'l', function() M.move_col(buf, 1) end, 'Table: next column' },
+        { 'k', function() M.move_row(buf, -1) end, 'Table: prev row' },
+        { 'j', function() M.move_row(buf, 1) end, 'Table: next row' },
+        { '<Left>', function() M.move_col(buf, -1) end, 'Table: prev column' },
+        { '<Right>', function() M.move_col(buf, 1) end, 'Table: next column' },
+        { '<Up>', function() M.move_row(buf, -1) end, 'Table: prev row' },
+        { '<Down>', function() M.move_row(buf, 1) end, 'Table: next row' },
+        { '0', function() M.goto_col(buf, 'first') end, 'Table: first column' },
+        { '^', function() M.goto_col(buf, 'first') end, 'Table: first column' },
+        { '_', function() M.goto_col(buf, 'first') end, 'Table: first column' },
+        { '$', function() M.goto_col(buf, 'last') end, 'Table: last column' },
+        { 'gg', function() M.goto_row(buf, 'first') end, 'Table: first row' },
+        { 'G', function() M.goto_row(buf, 'last') end, 'Table: last row' },
+        { '<CR>', function() edit.open(buf, 'normal') end, 'Table: edit cell (normal)' },
+        { 'i', function() edit.open(buf, 'insert_start') end, 'Table: edit cell (insert)' },
+        { 'a', function() edit.open(buf, 'insert_end') end, 'Table: edit cell (append)' },
+        { 'c', function() edit.open(buf, 'change') end, 'Table: change cell' },
+        { 'cc', function() edit.open(buf, 'change') end, 'Table: change cell' },
+        { 'o', function() ops.insert_row(buf, 'below') end, 'Table: insert row below' },
+        { 'O', function() ops.insert_row(buf, 'above') end, 'Table: insert row above' },
+        { 'dd', function() ops.delete_row(buf) end, 'Table: delete row' },
+        { 'yy', function() ops.yank_row(buf) end, 'Table: yank row' },
+        { 'p', function() ops.paste_row(buf, 'below') end, 'Table: paste row below' },
+        { 'P', function() ops.paste_row(buf, 'above') end, 'Table: paste row above' },
+        { '<leader>tic', function() ops.insert_col(buf, 'right') end, 'Table: insert column right' },
+        { '<leader>tiC', function() ops.insert_col(buf, 'left') end, 'Table: insert column left' },
+        { '<leader>tdc', function() ops.delete_col(buf) end, 'Table: delete column' },
+        { '<leader>tmh', function() ops.move_col(buf, -1) end, 'Table: move column left' },
+        { '<leader>tml', function() ops.move_col(buf, 1) end, 'Table: move column right' },
+        { '<leader>tmj', function() ops.move_row(buf, 1) end, 'Table: move row down' },
+        { '<leader>tmk', function() ops.move_row(buf, -1) end, 'Table: move row up' },
+        { '<leader>tal', function() ops.set_align(buf, 'left') end, 'Table: align column left' },
+        { '<leader>tac', function() ops.set_align(buf, 'center') end, 'Table: align column center' },
+        { '<leader>tar', function() ops.set_align(buf, 'right') end, 'Table: align column right' },
+        { '<leader>tad', function() ops.set_align(buf, 'default') end, 'Table: align column default' },
+        { 'u', function() M.undo(buf, false) end, 'Table: undo' },
+        { '<C-r>', function() M.undo(buf, true) end, 'Table: redo' },
+        { '<Esc>', function() M.exit(buf, true) end, 'Table: leave table mode' },
+        { 'q', function() M.exit(buf, true) end, 'Table: leave table mode' },
+    }
+
+    local saved = {}
+    for _, m in ipairs(maps) do
+        local lhs, rhs, desc = m[1], m[2], m[3]
+        saved[lhs] = vim.fn.maparg(lhs, 'n', false, true)
+        vim.keymap.set('n', lhs, rhs, {
+            buffer = buf,
+            nowait = true,
+            silent = true,
+            desc = desc,
+        })
+    end
+    st.saved.maps = saved
+end
+
+---@param buf integer
+---@param st render.md.table.State
+local function restore_maps(buf, st)
+    if not st.saved.maps then
+        return
+    end
+    for lhs, prev in pairs(st.saved.maps) do
+        pcall(vim.keymap.del, 'n', lhs, { buffer = buf })
+        if prev and not vim.tbl_isempty(prev) then
+            pcall(vim.fn.mapset, 'n', false, prev)
+        end
+    end
+    st.saved.maps = nil
+end
+
+---@param st render.md.table.State
+function M.hide_cursor(st)
+    if st.saved.guicursor == nil then
+        st.saved.guicursor = vim.o.guicursor
+    end
+    vim.o.guicursor = 'a:hor1-RenderMarkdownHiddenCursor'
+end
+
+---@param st render.md.table.State
+function M.show_cursor(st)
+    if st.saved.guicursor ~= nil then
+        vim.o.guicursor = st.saved.guicursor
+        st.saved.guicursor = nil
+    end
+end
+
+---@param buf integer
+---@param tbl render.md.table.TableMeta
+---@param lnum integer 0-based
+---@param win integer
+---@param skip_refresh? boolean
+function M.enter(buf, tbl, lnum, win, skip_refresh)
+    local st = M.get(buf)
+    local keep_col = (st.active and st.active.table_start == tbl.start_row)
+            and st.active.col
+        or 1
+    st.active = {
+        lnum = lnum,
+        col = math.max(1, math.min(keep_col, #tbl.cols)),
+        table_start = tbl.start_row,
+    }
+    if st.mode == 'inactive' then
+        st.mode = 'navigate'
+        st.saved.modifiable = vim.bo[buf].modifiable
+        vim.bo[buf].modifiable = false
+        M.hide_cursor(st)
+        install_maps(buf, st)
+    end
+    if vim.api.nvim_win_is_valid(win) then
+        st.internal_move = true
+        vim.api.nvim_win_set_cursor(win, { lnum + 1, 0 })
+        if vim.fn.winsaveview().leftcol > 0 then
+            vim.api.nvim_win_call(win, function()
+                vim.fn.winrestview({ leftcol = 0 })
+            end)
+        end
+    end
+    st.last_lnum = lnum
+    if not skip_refresh then
+        M.refresh(buf, win)
+    end
+end
+
+---@param buf integer
+---@param suppress? boolean
+function M.exit(buf, suppress)
+    local st = M.states[buf]
+    if not st or st.mode == 'inactive' then
+        return
+    end
+    if suppress and st.active then
+        st.suppressed_start = st.active.table_start
+    end
+    if st.edit and st.edit.ewin and vim.api.nvim_win_is_valid(st.edit.ewin) then
+        pcall(vim.api.nvim_win_close, st.edit.ewin, true)
+    end
+    st.edit = nil
+    st.mode = 'inactive'
+    st.active = nil
+    restore_maps(buf, st)
+    M.show_cursor(st)
+    if st.saved.modifiable ~= nil then
+        if vim.api.nvim_buf_is_valid(buf) then
+            vim.bo[buf].modifiable = st.saved.modifiable
+        end
+        st.saved.modifiable = nil
+    end
+    local win = M.win_for(buf)
+    if win then
+        M.refresh(buf, win)
+    end
+end
+
+---@param buf integer
+---@param win integer
+---@param enabled boolean
+function M.on_cursor(buf, win, enabled)
+    local st = M.states[buf]
+    if not st then
+        return
+    end
+    if st.mode == 'edit' then
+        return
+    end
+    if st.internal_move then
+        st.internal_move = false
+        return
+    end
+    local mode = vim.api.nvim_get_mode().mode
+    if not enabled or mode ~= 'n' then
+        if st.mode == 'navigate' then
+            M.exit(buf, false)
+        end
+        return
+    end
+    if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then
+        return
+    end
+    local pos = vim.api.nvim_win_get_cursor(win)
+    local cur_lnum = pos[1] - 1
+    local tbl = M.find_table(st.tables, cur_lnum)
+    if not tbl then
+        st.suppressed_start = nil
+        st.last_lnum = cur_lnum
+        if st.mode == 'navigate' then
+            M.exit(buf, false)
+        end
+        return
+    end
+    if st.suppressed_start == tbl.start_row then
+        st.last_lnum = cur_lnum
+        return
+    end
+    local target_lnum = cur_lnum
+    if cur_lnum == tbl.delim_row then
+        local going_up = st.last_lnum ~= nil and st.last_lnum > cur_lnum
+        if going_up then
+            target_lnum = tbl.rows[1].lnum
+        elseif tbl.rows[2] then
+            target_lnum = tbl.rows[2].lnum
+        else
+            target_lnum = tbl.rows[1].lnum
+        end
+    end
+    M.enter(buf, tbl, target_lnum, win, true)
+end
+
+---@param buf integer
+---@param delta integer
+function M.move_col(buf, delta)
+    local st = M.states[buf]
+    if not st or not st.active then
+        return
+    end
+    local tbl = M.find_table(st.tables, st.active.lnum)
+    if not tbl then
+        M.exit(buf, false)
+        return
+    end
+    st.active.col = math.max(1, math.min(st.active.col + delta, #tbl.cols))
+    local win = M.win_for(buf)
+    if win then
+        M.refresh(buf, win)
+    end
+end
+
+---@param buf integer
+---@param delta integer
+function M.move_row(buf, delta)
+    local st = M.states[buf]
+    if not st or not st.active then
+        return
+    end
+    local tbl, ri = M.find_row(st.tables, st.active.lnum)
+    if not tbl or not ri then
+        M.exit(buf, false)
+        return
+    end
+    local win = M.win_for(buf)
+    local next_ri = ri + delta
+    if next_ri < 1 then
+        local target = math.max(1, tbl.start_row)
+        M.exit(buf, false)
+        if win then
+            vim.api.nvim_win_set_cursor(win, { target, 0 })
+        end
+        return
+    elseif next_ri > #tbl.rows then
+        local line_count = vim.api.nvim_buf_line_count(buf)
+        local target = math.min(line_count, tbl.end_row + 2)
+        M.exit(buf, false)
+        if win then
+            vim.api.nvim_win_set_cursor(win, { target, 0 })
+        end
+        return
+    end
+    local next_lnum = tbl.rows[next_ri].lnum
+    st.active.lnum = next_lnum
+    st.last_lnum = next_lnum
+    if win then
+        st.internal_move = true
+        vim.api.nvim_win_set_cursor(win, { next_lnum + 1, 0 })
+        M.refresh(buf, win)
+    end
+end
+
+---@param buf integer
+---@param which 'first'|'last'
+function M.goto_col(buf, which)
+    local st = M.states[buf]
+    if not st or not st.active then
+        return
+    end
+    local tbl = M.find_table(st.tables, st.active.lnum)
+    if not tbl then
+        return
+    end
+    st.active.col = which == 'first' and 1 or #tbl.cols
+    local win = M.win_for(buf)
+    if win then
+        M.refresh(buf, win)
+    end
+end
+
+---@param buf integer
+---@param which 'first'|'last'
+function M.goto_row(buf, which)
+    local st = M.states[buf]
+    if not st or not st.active then
+        return
+    end
+    local tbl = M.find_table(st.tables, st.active.lnum)
+    if not tbl or #tbl.rows == 0 then
+        return
+    end
+    local target = which == 'first' and tbl.rows[1].lnum
+        or tbl.rows[#tbl.rows].lnum
+    st.active.lnum = target
+    st.last_lnum = target
+    local win = M.win_for(buf)
+    if win then
+        st.internal_move = true
+        vim.api.nvim_win_set_cursor(win, { target + 1, 0 })
+        M.refresh(buf, win)
+    end
+end
+
+---@param buf integer
+---@param is_redo boolean
+function M.undo(buf, is_redo)
+    local st = M.states[buf]
+    if not st then
+        return
+    end
+    local was_mod = vim.bo[buf].modifiable
+    vim.bo[buf].modifiable = true
+    pcall(vim.cmd, is_redo and 'silent redo' or 'silent undo')
+    vim.bo[buf].modifiable = was_mod
+    local win = M.win_for(buf)
+    if win then
+        M.force_refresh(buf, win)
+    end
+end
+
+return M

@@ -8,6 +8,8 @@ local replacements = require('render-markdown.lib.replacements')
 ---@field private marks render.md.Extmark[]
 ---@field private generated render.md.Extmark[]
 ---@field private table_wraps table<integer, render.md.Extmark>
+---@field private table_rows table<integer, render.md.Extmark[]>
+---@field private tables render.md.table.TableMeta[]
 ---@field private tick integer?
 ---@field n integer
 local Decorator = {}
@@ -22,6 +24,8 @@ function Decorator.new(buf)
     self.marks = {}
     self.generated = {}
     self.table_wraps = {}
+    self.table_rows = {}
+    self.tables = {}
     self.tick = nil
     self.n = 0
     return self
@@ -49,10 +53,26 @@ end
 function Decorator:set(marks)
     self.marks = marks
     self.table_wraps = {}
+    self.table_rows = {}
+    self.tables = {}
+    local seen_tables = {} ---@type table<render.md.table.TableMeta, true>
     for _, extmark in ipairs(marks) do
         local mark = extmark:get()
         if mark.table_wrap then
             self.table_wraps[mark.start_row] = extmark
+        end
+        if mark.table_row then
+            local row_marks = self.table_rows[mark.start_row]
+            if not row_marks then
+                row_marks = {}
+                self.table_rows[mark.start_row] = row_marks
+            end
+            row_marks[#row_marks + 1] = extmark
+            local tm = mark.table_row.table_meta
+            if not seen_tables[tm] then
+                seen_tables[tm] = true
+                self.tables[#self.tables + 1] = tm
+            end
         end
     end
     self.tick = self:get_tick()
@@ -68,6 +88,22 @@ end
 ---@return table<integer, render.md.Extmark>
 function Decorator:table_wrap_map()
     return self.table_wraps
+end
+
+---@param row integer
+---@return render.md.Extmark[]?
+function Decorator:table_row_marks(row)
+    return self.table_rows[row]
+end
+
+---@return table<integer, render.md.Extmark[]>
+function Decorator:table_row_map()
+    return self.table_rows
+end
+
+---@return render.md.table.TableMeta[]
+function Decorator:table_metas()
+    return self.tables
 end
 
 ---@param ns integer

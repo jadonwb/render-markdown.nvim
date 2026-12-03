@@ -125,4 +125,55 @@ function Extmark:reset_virt_lines(ns, buf)
     end
 end
 
+---@param ns integer
+---@param buf integer
+---@param virt_text render.md.mark.Line
+---@param key string
+function Extmark:set_virt_text(ns, buf, virt_text, key)
+    if not self.id or self.cursor_key == key then
+        return
+    end
+    local mark = self.mark
+    local opts = vim.tbl_extend('force', mark.opts, {
+        id = self.id,
+        virt_text = virt_text,
+        strict = false,
+    })
+    local ok = pcall(
+        vim.api.nvim_buf_set_extmark,
+        buf,
+        ns,
+        mark.start_row,
+        mark.start_col,
+        opts
+    )
+    if ok then
+        self.cursor_key = key
+    end
+end
+
+---@param ns integer
+---@param buf integer
+function Extmark:reset_virt_text(ns, buf)
+    if not self.id or not self.cursor_key then
+        return
+    end
+    local mark = self.mark
+    local opts = vim.tbl_extend('force', mark.opts, {
+        id = self.id,
+        strict = false,
+    })
+    local ok = pcall(
+        vim.api.nvim_buf_set_extmark,
+        buf,
+        ns,
+        mark.start_row,
+        mark.start_col,
+        opts
+    )
+    if ok then
+        self.cursor_key = nil
+    end
+end
+
 return Extmark

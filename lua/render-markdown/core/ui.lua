@@ -138,6 +138,7 @@ function Updater:run()
         end
     end
     if not render then
+        require('render-markdown.table').exit(self.buf, false)
         self:clear()
     else
         self:render()
@@ -162,6 +163,10 @@ function Updater:render()
             local initial = self.decorator:initial()
             self:clear()
             self.decorator:set(extmarks)
+            require('render-markdown.table').set_tables(
+                self.buf,
+                self.decorator:table_metas()
+            )
             if initial then
                 compat.fix_lsp_window(self.buf, self.win, extmarks)
                 state.on.initial({ buf = self.buf, win = self.win })
@@ -278,14 +283,122 @@ local function find_virtual_cursor(cell, cur_col)
     return nil, nil
 end
 
+---@param line render.md.mark.Line
+---@param start_vcol integer
+---@param end_vcol integer
+---@param focus_hl string
+---@return render.md.mark.Line
+local function highlight_span(line, start_vcol, end_vcol, focus_hl)
+    local result = {} ---@type render.md.mark.Line
+    local vcol = 0
+    for _, chunk in ipairs(line) do
+        local text, hl = chunk[1], chunk[2]
+        local w = str.width(text)
+        local c_end = vcol + w
+        if c_end <= start_vcol or vcol >= end_vcol then
+            result[#result + 1] = chunk
+        elseif vcol >= start_vcol and c_end <= end_vcol then
+            result[#result + 1] = { text, focus_hl }
+        else
+            local cur = vcol
+            local buf_text = {}
+            local buf_hl = nil ---@type render.md.mark.Hl?
+            local function flush()
+                if #buf_text > 0 then
+                    result[#result + 1] = { table.concat(buf_text), buf_hl }
+                    buf_text = {}
+                end
+            end
+            for _, char in ipairs(str.chars(text)) do
+                local cw = str.width(char)
+                local in_span = cur >= start_vcol and cur < end_vcol
+                local ch_hl = in_span and focus_hl or hl
+                if buf_hl ~= nil and not vim.deep_equal(buf_hl, ch_hl) then
+                    flush()
+                end
+                buf_hl = ch_hl
+                buf_text[#buf_text + 1] = char
+                cur = cur + cw
+            end
+            flush()
+        end
+        vcol = c_end
+    end
+    return result
+end
+
 ---@private
 function Updater:display()
     local range = self:hidden()
     self.decorator:display(M.ns, function(extmark)
         return self:hide(extmark, range)
     end)
+    self:update_table_focus()
     self:update_table_cursor()
     state.on.render({ buf = self.buf, win = self.win })
+end
+
+---@private
+function Updater:update_table_focus()
+    local row_map = self.decorator:table_row_map()
+    if not next(row_map) then
+        return
+    end
+    local table_nav = require('render-markdown.table')
+    if self.config.pipe_table.interactive then
+        table_nav.on_cursor(self.buf, self.win, self.config.enabled)
+    end
+    local active = table_nav.get_active(self.buf)
+    for row_lnum, extmarks in pairs(row_map) do
+        if active and active.lnum == row_lnum then
+            local key = ('%d:%d'):format(row_lnum, active.col)
+            for _, extmark in ipairs(extmarks) do
+                local mark = extmark:get()
+                local meta = mark.table_row
+                local col_meta = meta and meta.table_meta.cols[active.col]
+                if meta and col_meta then
+                    local s, e = col_meta.box_start, col_meta.box_end
+                    if meta.kind == 'first' and mark.opts.virt_text then
+                        local updated = highlight_span(
+                            mark.opts.virt_text,
+                            s,
+                            e,
+                            'RenderMarkdownTableFocus'
+                        )
+                        extmark:set_virt_text(M.ns, self.buf, updated, key)
+                    elseif meta.kind == 'rest' and mark.opts.virt_lines then
+                        local content_rest = meta.height - 1
+                        local updated = {} ---@type render.md.mark.Line[]
+                        for i, line in ipairs(mark.opts.virt_lines) do
+                            if i <= content_rest then
+                                updated[i] = highlight_span(
+                                    line,
+                                    s,
+                                    e,
+                                    'RenderMarkdownTableFocus'
+                                )
+                            else
+                                updated[i] = line
+                            end
+                        end
+                        extmark:set_virt_lines(M.ns, self.buf, updated, key)
+                    end
+                end
+            end
+        else
+            for _, extmark in ipairs(extmarks) do
+                local mark = extmark:get()
+                local meta = mark.table_row
+                if meta then
+                    if meta.kind == 'first' then
+                        extmark:reset_virt_text(M.ns, self.buf)
+                    else
+                        extmark:reset_virt_lines(M.ns, self.buf)
+                    end
+                end
+            end
+        end
+    end
 end
 
 ---@private
@@ -388,6 +501,27 @@ function Updater:hide(extmark, range)
     local show = env.mode.join(self.config.render_modes, mark.modes)
     if not env.mode.is(self.mode, show) then
         return true
+    end
+
+    -- interactive table rows conceal the entire raw line and render all inline
+    -- content inside virt_text/virt_lines, so hide other inline marks on that row
+    if mark.conceal ~= 'table_border' then
+        local row_marks = self.decorator:table_row_marks(mark.start_row)
+        if row_marks and #row_marks > 0 then
+            local row_extmark = row_marks[1]
+            local row_mark = row_extmark:get()
+            local row_show =
+                env.mode.join(self.config.render_modes, row_mark.modes)
+            local row_visible = env.mode.is(self.mode, row_show)
+            if row_visible and row_extmark:overlaps(range) then
+                local ignore_tb = self.config.anti_conceal.ignore.table_border
+                row_visible = ignore_tb ~= nil
+                    and env.mode.is(self.mode, ignore_tb)
+            end
+            if row_visible then
+                return true
+            end
+        end
     end
 
     -- inline marks inside a wrapped table cell's concealed overflow are already
