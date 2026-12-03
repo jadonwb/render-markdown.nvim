@@ -147,6 +147,19 @@ function M.open(buf, start_mode)
     vim.keymap.set('n', 'q', function()
         M.cancel(buf)
     end, kopts)
+    local function commit_and_save()
+        M.commit(buf, 0)
+        if
+            vim.api.nvim_buf_is_valid(buf)
+            and vim.api.nvim_buf_get_name(buf) ~= ''
+        then
+            vim.api.nvim_buf_call(buf, function()
+                vim.cmd('silent update')
+            end)
+        end
+    end
+    vim.keymap.set({ 'n', 'i', 'v' }, '<C-s>', commit_and_save, kopts)
+    vim.keymap.set({ 'n', 'i', 'v' }, '<C-S-s>', commit_and_save, kopts)
 
     vim.api.nvim_create_autocmd({ 'BufLeave', 'WinLeave' }, {
         buffer = ebuf,
