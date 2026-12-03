@@ -90,11 +90,6 @@ function M.init()
         default = true,
     })
 
-    vim.api.nvim_set_hl(0, M.prefix .. 'TableFocus', {
-        link = 'Visual',
-        default = true,
-    })
-
     vim.api.nvim_set_hl(0, M.prefix .. 'TableEdit', {
         link = 'CursorLine',
         default = true,
@@ -106,6 +101,8 @@ function M.init()
         default = true,
     })
 
+    M.setup_table_focus()
+
     -- reload generated colors on color scheme change
     vim.api.nvim_create_autocmd('ColorScheme', {
         group = vim.api.nvim_create_augroup('RenderMarkdownColors', {}),
@@ -114,7 +111,25 @@ function M.init()
 end
 
 ---@private
+function M.setup_table_focus()
+    local visual = vim.api.nvim_get_hl(0, { name = 'Visual', link = false })
+    if visual and (visual.bg or visual.ctermbg) then
+        vim.api.nvim_set_hl(0, M.prefix .. 'TableFocus', {
+            bg = visual.bg,
+            ctermbg = visual.ctermbg,
+            default = true,
+        })
+    else
+        vim.api.nvim_set_hl(0, M.prefix .. 'TableFocus', {
+            link = 'Visual',
+            default = true,
+        })
+    end
+end
+
+---@private
 function M.reload()
+    M.setup_table_focus()
     for _, color in pairs(M.cache.combine) do
         M.combine(color.fg, color.bg, true)
     end

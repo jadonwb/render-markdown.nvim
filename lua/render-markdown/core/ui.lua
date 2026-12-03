@@ -283,6 +283,23 @@ local function find_virtual_cursor(cell, cur_col)
     return nil, nil
 end
 
+---@param hl render.md.mark.Hl
+---@param focus_hl string
+---@return render.md.mark.Hl
+local function stack_hl(hl, focus_hl)
+    if type(hl) == 'table' then
+        local copy = {}
+        for i, h in ipairs(hl) do
+            copy[i] = h
+        end
+        copy[#copy + 1] = focus_hl
+        return copy
+    elseif hl and hl ~= '' then
+        return { hl, focus_hl }
+    end
+    return focus_hl
+end
+
 ---@param line render.md.mark.Line
 ---@param start_vcol integer
 ---@param end_vcol integer
@@ -298,7 +315,7 @@ local function highlight_span(line, start_vcol, end_vcol, focus_hl)
         if c_end <= start_vcol or vcol >= end_vcol then
             result[#result + 1] = chunk
         elseif vcol >= start_vcol and c_end <= end_vcol then
-            result[#result + 1] = { text, focus_hl }
+            result[#result + 1] = { text, stack_hl(hl, focus_hl) }
         else
             local cur = vcol
             local buf_text = {}
@@ -312,7 +329,7 @@ local function highlight_span(line, start_vcol, end_vcol, focus_hl)
             for _, char in ipairs(str.chars(text)) do
                 local cw = str.width(char)
                 local in_span = cur >= start_vcol and cur < end_vcol
-                local ch_hl = in_span and focus_hl or hl
+                local ch_hl = in_span and stack_hl(hl, focus_hl) or hl
                 if buf_hl ~= nil and not vim.deep_equal(buf_hl, ch_hl) then
                     flush()
                 end
@@ -505,7 +522,8 @@ function Updater:hide(extmark, range)
 
     -- interactive table rows conceal the entire raw line and render all inline
     -- content inside virt_text/virt_lines, so hide other inline marks on that row
-    if mark.conceal ~= 'table_border' then
+    -- (but keep virtual_lines like the table's top border).
+    if mark.conceal ~= 'table_border' and mark.conceal ~= 'virtual_lines' then
         local row_marks = self.decorator:table_row_marks(mark.start_row)
         if row_marks and #row_marks > 0 then
             local row_extmark = row_marks[1]

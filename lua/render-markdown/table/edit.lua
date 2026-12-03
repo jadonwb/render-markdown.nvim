@@ -128,6 +128,10 @@ function M.open(buf, start_mode)
     })
 
     local kopts = { buffer = ebuf, nowait = true, silent = true }
+    vim.keymap.set('n', 'j', 'gj', kopts)
+    vim.keymap.set('n', 'k', 'gk', kopts)
+    vim.keymap.set('n', '<Down>', 'gj', kopts)
+    vim.keymap.set('n', '<Up>', 'gk', kopts)
     vim.keymap.set({ 'n', 'i' }, '<CR>', function()
         M.commit(buf, 0)
     end, kopts)
@@ -143,6 +147,20 @@ function M.open(buf, start_mode)
     vim.keymap.set('n', 'q', function()
         M.cancel(buf)
     end, kopts)
+
+    vim.api.nvim_create_autocmd({ 'BufLeave', 'WinLeave' }, {
+        buffer = ebuf,
+        once = true,
+        callback = function()
+            if st.edit and st.edit.ewin == ewin then
+                vim.schedule(function()
+                    if st.edit and st.edit.ewin == ewin then
+                        M.commit(buf, 0)
+                    end
+                end)
+            end
+        end,
+    })
 
     vim.api.nvim_create_autocmd('WinClosed', {
         pattern = tostring(ewin),
