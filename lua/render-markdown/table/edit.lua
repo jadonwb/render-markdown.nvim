@@ -76,8 +76,9 @@ function M.open(buf, start_mode)
 
     local ebuf = vim.api.nvim_create_buf(false, true)
     vim.bo[ebuf].bufhidden = 'wipe'
-    vim.bo[ebuf].filetype = 'markdown'
+    vim.bo[ebuf].filetype = 'markdown.table_cell'
     vim.api.nvim_buf_set_lines(ebuf, 0, -1, false, { value })
+    pcall(vim.treesitter.start, ebuf, 'markdown')
 
     -- Disable render-markdown inside the scratch cell editor so raw syntax is visible.
     local ok_state, rm_state = pcall(require, 'render-markdown.state')

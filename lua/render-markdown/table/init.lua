@@ -355,6 +355,26 @@ function M.on_cursor(buf, win, enabled)
     M.enter(buf, tbl, target_lnum, win, true)
 end
 
+---@param buf? integer
+---@param win? integer
+function M.enter_at_cursor(buf, win)
+    buf = (buf == nil or buf == 0) and vim.api.nvim_get_current_buf() or buf
+    win = (win == nil or win == 0) and vim.api.nvim_get_current_win() or win
+    local st = M.get(buf)
+    st.suppressed_start = nil
+    local pos = vim.api.nvim_win_get_cursor(win)
+    local cur_lnum = pos[1] - 1
+    local tbl = M.find_table(st.tables, cur_lnum)
+    if not tbl then
+        return
+    end
+    local target_lnum = cur_lnum
+    if cur_lnum == tbl.delim_row then
+        target_lnum = tbl.rows[2] and tbl.rows[2].lnum or tbl.rows[1].lnum
+    end
+    M.enter(buf, tbl, target_lnum, win, false)
+end
+
 ---@param buf integer
 ---@param delta integer
 function M.move_col(buf, delta)
