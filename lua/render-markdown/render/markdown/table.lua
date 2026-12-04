@@ -695,7 +695,10 @@ function Render:border_row(row, position, lines)
         return
     end
 
-    local output = self:indent():line(true):extend(line):get()
+    -- `body` already includes `self.data.prefixes[start_row]`, which contains
+    -- the section indent; only prepend indent for `above` and `below`.
+    local output = position == 'body' and line:get()
+        or self:indent():line(true):extend(line):get()
     if lines then
         local index = position == 'above' and 1 or #lines + 1
         table.insert(lines, index, output)
