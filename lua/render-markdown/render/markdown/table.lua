@@ -89,16 +89,23 @@ function Render:delimiter()
 
     local line = self:line()
     if self.config.interactive and self.data.layout.wrap then
-        line:extend(self.data.prefixes[delim.start_row])
+        -- The indent handler (and any blockquote prefix before delim.start_col)
+        -- already renders on this line; only conceal the raw delimiter itself.
         line:extend(delimiter)
         local _, raw = delim:line('first', 0)
         local raw_len = raw and #raw or delim.end_col
-        if raw_len > 0 then
-            self.marks:add(self.config, 'table_border', delim.start_row, 0, {
-                priority = 200,
-                end_col = raw_len,
-                conceal = '',
-            })
+        if raw_len > delim.start_col then
+            self.marks:add(
+                self.config,
+                'table_border',
+                delim.start_row,
+                delim.start_col,
+                {
+                    priority = 200,
+                    end_col = raw_len,
+                    conceal = '',
+                }
+            )
         end
         self.marks:add(self.config, 'table_border', delim.start_row, raw_len, {
             virt_text = line:get(),
