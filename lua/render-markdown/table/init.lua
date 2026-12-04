@@ -17,7 +17,9 @@
 ---@field internal_move boolean
 ---@field suppressed_start? integer
 ---@field last_lnum? integer
+---@field yanked_kind? 'row'|'cell'
 ---@field yanked_row? string
+---@field yanked_cell? string
 
 local M = {}
 
@@ -169,9 +171,13 @@ local function install_maps(buf, st)
         { 'o', function() ops.insert_row(buf, 'below') end, 'Table: insert row below' },
         { 'O', function() ops.insert_row(buf, 'above') end, 'Table: insert row above' },
         { 'dd', function() ops.delete_row(buf) end, 'Table: delete row' },
+        { 'dic', function() ops.delete_cell(buf) end, 'Table: delete cell' },
+        { 'dac', function() ops.delete_cell(buf) end, 'Table: delete cell' },
         { 'yy', function() ops.yank_row(buf) end, 'Table: yank row' },
-        { 'p', function() ops.paste_row(buf, 'below') end, 'Table: paste row below' },
-        { 'P', function() ops.paste_row(buf, 'above') end, 'Table: paste row above' },
+        { 'yic', function() ops.yank_cell(buf, false) end, 'Table: yank cell' },
+        { 'yac', function() ops.yank_cell(buf, true) end, 'Table: yank cell (with padding)' },
+        { 'p', function() ops.paste_row(buf, 'below') end, 'Table: paste cell or row below' },
+        { 'P', function() ops.paste_row(buf, 'above') end, 'Table: paste cell or row above' },
         { '<leader>mic', function() ops.insert_col(buf, 'right') end, 'Table: insert column right' },
         { '<leader>miC', function() ops.insert_col(buf, 'left') end, 'Table: insert column left' },
         { '<leader>mdc', function() ops.delete_col(buf) end, 'Table: delete column' },

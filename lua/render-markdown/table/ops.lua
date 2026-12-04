@@ -95,6 +95,118 @@ function M.insert_row(buf, where)
     finish_op(buf, tbl, insert_at)
 end
 
+---@param text string
+---@param regtype 'c'|'l'
+local function set_yank_reg(text, regtype)
+    local reg = vim.v.register
+    if not reg or reg == '' then
+        reg = '"'
+    end
+    vim.fn.setreg(reg, text, regtype)
+    if reg == '"' and vim.o.clipboard:find('unnamedplus', 1, true) then
+        vim.fn.setreg('+', text, regtype)
+    elseif reg == '"' and vim.o.clipboard:find('unnamed', 1, true) then
+        vim.fn.setreg('*', text, regtype)
+    end
+end
+
+---@param text string
+---@return string
+local function escape_cell(text)
+    local one_line = vim.trim(text:gsub('\r?\n', ' '))
+    return one_line:gsub('([^\\])|', '%1\\|'):gsub('^|', '\\|')
+end
+
+---@param line string
+---@param col_idx integer 1-based
+---@return integer?, integer?
+local function live_cell_span(line, col_idx)
+    local pipes = {}
+    local i = 1
+    while i <= #line do
+        local b = line:byte(i)
+        if b == 92 then -- '\'
+            i = i + 2
+        elseif b == 124 then -- '|'
+            pipes[#pipes + 1] = i - 1 -- 0-based byte offset
+            i = i + 1
+        else
+            i = i + 1
+        end
+    end
+    if pipes[col_idx] and pipes[col_idx + 1] then
+        return pipes[col_idx] + 1, pipes[col_idx + 1]
+    end
+    return nil, nil
+end
+
+---@param buf integer
+---@param around boolean
+function M.yank_cell(buf, around)
+    local nav = require('render-markdown.table')
+    local st = nav.peek(buf)
+    if not st or not st.active then
+        return
+    end
+    local lnum = st.active.lnum
+    local line = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1] or ''
+    local left_end, right_start = live_cell_span(line, st.active.col)
+    if not left_end or not right_start then
+        return
+    end
+    local raw = line:sub(left_end + 1, right_start)
+    local text = around and raw or vim.trim(raw)
+    st.yanked_kind = 'cell'
+    st.yanked_cell = vim.trim(raw)
+    set_yank_reg(text, 'c')
+end
+
+---@param buf integer
+function M.delete_cell(buf)
+    local nav = require('render-markdown.table')
+    local st = nav.peek(buf)
+    if not st or not st.active then
+        return
+    end
+    local tbl, ri = nav.find_row(st.tables, st.active.lnum)
+    if not tbl or not ri then
+        return
+    end
+    local lnum = st.active.lnum
+    local line = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1] or ''
+    local left_end, right_start = live_cell_span(line, st.active.col)
+    if not left_end or not right_start then
+        return
+    end
+    local raw = vim.trim(line:sub(left_end + 1, right_start))
+    st.yanked_kind = 'cell'
+    st.yanked_cell = raw
+    set_yank_reg(raw, 'c')
+
+    local other_non_empty = false
+    for i = 1, #tbl.cols do
+        if i ~= st.active.col then
+            local ls, rs = live_cell_span(line, i)
+            if ls and rs and vim.trim(line:sub(ls + 1, rs)) ~= '' then
+                other_non_empty = true
+                break
+            end
+        end
+    end
+    local replacement = other_non_empty and '  ' or ' ... '
+    with_modifiable(buf, function()
+        vim.api.nvim_buf_set_text(
+            buf,
+            lnum,
+            left_end,
+            lnum,
+            right_start,
+            { replacement }
+        )
+    end)
+    finish_op(buf, tbl, lnum, st.active.col)
+end
+
 ---@param buf integer
 function M.delete_row(buf)
     local nav = require('render-markdown.table')
@@ -107,7 +219,12 @@ function M.delete_row(buf)
         return
     end
     local lnum = tbl.rows[ri].lnum
-    st.yanked_row = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1]
+    local line = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1]
+    st.yanked_kind = 'row'
+    st.yanked_row = line
+    if line then
+        set_yank_reg(line, 'l')
+    end
     with_modifiable(buf, function()
         vim.api.nvim_buf_set_lines(buf, lnum, lnum + 1, false, {})
     end)
@@ -125,8 +242,9 @@ function M.yank_row(buf)
     local lnum = st.active.lnum
     local line = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1]
     if line then
+        st.yanked_kind = 'row'
         st.yanked_row = line
-        vim.fn.setreg('"', line, 'l')
+        set_yank_reg(line, 'l')
     end
 end
 
@@ -135,11 +253,37 @@ end
 function M.paste_row(buf, where)
     local nav = require('render-markdown.table')
     local st = nav.peek(buf)
-    if not st or not st.active or not st.yanked_row then
+    if not st or not st.active then
         return
     end
     local tbl, ri = nav.find_row(st.tables, st.active.lnum)
     if not tbl or not ri then
+        return
+    end
+    if st.yanked_kind == 'cell' and st.yanked_cell ~= nil then
+        local lnum = st.active.lnum
+        local line =
+            vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1] or ''
+        local left_end, right_start = live_cell_span(line, st.active.col)
+        if not left_end or not right_start then
+            return
+        end
+        local val = escape_cell(st.yanked_cell)
+        local replacement = val == '' and '  ' or (' ' .. val .. ' ')
+        with_modifiable(buf, function()
+            vim.api.nvim_buf_set_text(
+                buf,
+                lnum,
+                left_end,
+                lnum,
+                right_start,
+                { replacement }
+            )
+        end)
+        finish_op(buf, tbl, lnum, st.active.col)
+        return
+    end
+    if not st.yanked_row then
         return
     end
     local insert_at
