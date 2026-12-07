@@ -126,6 +126,18 @@ function Updater:run()
         return
     end
     self.mode = env.mode.get() -- mode is only available after this point
+    if
+        self.config.enabled
+        and self.config.pipe_table.interactive
+        and self.mode == 'n'
+        and env.win.current() == self.win
+        and env.buf.current() == self.buf
+    then
+        local pos = vim.api.nvim_win_get_cursor(self.win)
+        if self.decorator:table_row_marks(pos[1] - 1) then
+            require('render-markdown.table').on_cursor(self.buf, self.win, true)
+        end
+    end
     local render = self.config.enabled
         and self.config.resolved:render(self.mode)
         and env.win.view(self.win).leftcol == 0
@@ -355,6 +367,99 @@ function Updater:display()
     state.on.render({ buf = self.buf, win = self.win })
 end
 
+---@param line render.md.mark.Line
+---@param start_vcol integer
+---@param end_vcol integer
+---@return string, integer[]
+local function slice_line_text(line, start_vcol, end_vcol)
+    local chars = {} ---@type string[]
+    local byte_to_vcol = {} ---@type integer[]
+    local vcol = 0
+    for _, chunk in ipairs(line) do
+        local text = chunk[1]
+        local w = str.width(text)
+        local c_end = vcol + w
+        if c_end > start_vcol and vcol < end_vcol then
+            local cur = vcol
+            for _, char in ipairs(str.chars(text)) do
+                local cw = str.width(char)
+                if cur >= start_vcol and cur < end_vcol then
+                    chars[#chars + 1] = char
+                    for _ = 1, #char do
+                        byte_to_vcol[#byte_to_vcol + 1] = cur
+                    end
+                end
+                cur = cur + cw
+            end
+        end
+        vcol = c_end
+    end
+    return table.concat(chars), byte_to_vcol
+end
+
+---@param line render.md.mark.Line
+---@param re vim.regex
+---@param cols render.md.table.MetaCol[]
+---@param cur_col_idx? integer
+---@param cur_hl string
+---@return render.md.mark.Line, boolean
+local function highlight_search_on_line(line, re, cols, cur_col_idx, cur_hl)
+    local out = line
+    local matched = false
+    for ci, col_meta in ipairs(cols) do
+        local text, b2v = slice_line_text(out, col_meta.box_start, col_meta.box_end)
+        if #text > 0 then
+            local hl = (cur_col_idx == ci) and cur_hl or 'Search'
+            local pos = 1
+            while pos <= #text do
+                local s, e = re:match_str(text:sub(pos))
+                if not s or not e or e <= s then
+                    break
+                end
+                local abs_s = pos + s
+                local abs_e = pos + e - 1
+                local vs = b2v[abs_s]
+                local ve = b2v[abs_e]
+                if vs and ve then
+                    out = highlight_span(out, vs, ve + 1, hl)
+                    matched = true
+                end
+                pos = pos + math.max(e, 1)
+            end
+        end
+    end
+    return out, matched
+end
+
+---@return vim.regex?, string?, boolean
+local function active_search_regex(mode)
+    local pat = nil ---@type string?
+    local is_inc = false
+    if mode == 'c' then
+        local ct = vim.fn.getcmdtype()
+        if ct == '/' or ct == '?' then
+            local cl = vim.fn.getcmdline()
+            if cl ~= '' then
+                pat = cl
+                is_inc = true
+            end
+        end
+    elseif vim.v.hlsearch == 1 then
+        local reg = vim.fn.getreg('/')
+        if reg ~= '' then
+            pat = reg
+        end
+    end
+    if not pat then
+        return nil, nil, false
+    end
+    local ok, re = pcall(vim.regex, pat)
+    if not ok or not re then
+        return nil, nil, false
+    end
+    return re, pat, is_inc
+end
+
 ---@private
 function Updater:update_table_focus()
     local row_map = self.decorator:table_row_map()
@@ -366,39 +471,99 @@ function Updater:update_table_focus()
         table_nav.on_cursor(self.buf, self.win, self.config.enabled)
     end
     local active = table_nav.get_active(self.buf)
+    local search_pos = table_nav.get_search_pos(self.buf)
+    local re, search_pat, is_inc = active_search_regex(self.mode)
+    local cur_search_hl = is_inc and 'IncSearch' or 'CurSearch'
+    local search_tag = search_pat and ((is_inc and 'i:' or 's:') .. search_pat)
+        or ''
+    local sp_tag = search_pos and (('%d:%d'):format(search_pos[1], search_pos[2]))
+        or ''
+
     for row_lnum, extmarks in pairs(row_map) do
-        if active and active.lnum == row_lnum then
-            local key = ('%d:%d'):format(row_lnum, active.col)
+        local is_active_row = active ~= nil and active.lnum == row_lnum
+        local cur_col_idx = nil ---@type integer?
+        if is_active_row and active and (search_pos or is_inc) then
+            cur_col_idx = active.col
+        end
+        if is_active_row or re then
+            local key = ('%d:%d|%s|%s'):format(
+                is_active_row and row_lnum or -1,
+                is_active_row and active.col or 0,
+                search_tag,
+                sp_tag
+            )
             for _, extmark in ipairs(extmarks) do
                 local mark = extmark:get()
                 local meta = mark.table_row
-                local col_meta = meta and meta.table_meta.cols[active.col]
-                if meta and col_meta then
-                    local s, e = col_meta.box_start, col_meta.box_end
+                if meta then
+                    local cols = meta.table_meta.cols
+                    local col_meta = is_active_row and active and cols[active.col]
+                        or nil
                     if meta.kind == 'first' and mark.opts.virt_text then
-                        local updated = highlight_span(
-                            mark.opts.virt_text,
-                            s,
-                            e,
-                            'RenderMarkdownTableFocus'
-                        )
-                        extmark:set_virt_text(M.ns, self.buf, updated, key)
+                        local updated = mark.opts.virt_text
+                        local changed = false
+                        if col_meta then
+                            updated = highlight_span(
+                                updated,
+                                col_meta.box_start,
+                                col_meta.box_end,
+                                'RenderMarkdownTableFocus'
+                            )
+                            changed = true
+                        end
+                        if re then
+                            local sm
+                            updated, sm = highlight_search_on_line(
+                                updated,
+                                re,
+                                cols,
+                                cur_col_idx,
+                                cur_search_hl
+                            )
+                            changed = changed or sm
+                        end
+                        if changed then
+                            extmark:set_virt_text(M.ns, self.buf, updated, key)
+                        else
+                            extmark:reset_virt_text(M.ns, self.buf)
+                        end
                     elseif meta.kind == 'rest' and mark.opts.virt_lines then
                         local content_rest = meta.height - 1
                         local updated = {} ---@type render.md.mark.Line[]
+                        local changed = false
                         for i, line in ipairs(mark.opts.virt_lines) do
                             if i <= content_rest then
-                                updated[i] = highlight_span(
-                                    line,
-                                    s,
-                                    e,
-                                    'RenderMarkdownTableFocus'
-                                )
+                                local l = line
+                                if col_meta then
+                                    l = highlight_span(
+                                        l,
+                                        col_meta.box_start,
+                                        col_meta.box_end,
+                                        'RenderMarkdownTableFocus'
+                                    )
+                                    changed = true
+                                end
+                                if re then
+                                    local sm
+                                    l, sm = highlight_search_on_line(
+                                        l,
+                                        re,
+                                        cols,
+                                        cur_col_idx,
+                                        cur_search_hl
+                                    )
+                                    changed = changed or sm
+                                end
+                                updated[i] = l
                             else
                                 updated[i] = line
                             end
                         end
-                        extmark:set_virt_lines(M.ns, self.buf, updated, key)
+                        if changed then
+                            extmark:set_virt_lines(M.ns, self.buf, updated, key)
+                        else
+                            extmark:reset_virt_lines(M.ns, self.buf)
+                        end
                     end
                 end
             end

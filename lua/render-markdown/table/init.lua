@@ -20,6 +20,7 @@
 ---@field yanked_kind? 'row'|'cell'
 ---@field yanked_row? string
 ---@field yanked_cell? string
+---@field search_pos? integer[] { lnum_0based, col_0based }
 
 local M = {}
 
@@ -42,6 +43,7 @@ function M.get(buf)
             suppressed_start = nil,
             last_lnum = nil,
             yanked_row = nil,
+            search_pos = nil,
         }
         M.states[buf] = st
     end
@@ -60,6 +62,37 @@ function M.get_active(buf)
     local st = M.states[buf]
     if st and st.mode ~= 'inactive' then
         return st.active
+    end
+    return nil
+end
+
+---@param buf integer
+---@return integer[]?
+function M.get_search_pos(buf)
+    local st = M.states[buf]
+    return st and st.search_pos or nil
+end
+
+---@param tbl render.md.table.TableMeta
+---@param lnum integer 0-based
+---@param byte_col integer 0-based
+---@return integer?
+local function col_for_byte(tbl, lnum, byte_col)
+    for _, row in ipairs(tbl.rows) do
+        if row.lnum == lnum then
+            for ci, cell in ipairs(row.cells) do
+                if
+                    byte_col >= cell.pipe_left_end
+                    and byte_col <= cell.pipe_right_start
+                then
+                    return ci
+                end
+            end
+            if #row.cells > 0 and byte_col > row.cells[#row.cells].pipe_right_start then
+                return #row.cells
+            end
+            return 1
+        end
     end
     return nil
 end
@@ -191,6 +224,8 @@ local function install_maps(buf, st)
         { '<leader>mad', function() ops.set_align(buf, 'default') end, 'Table: align column default' },
         { 'u', function() M.undo(buf, false) end, 'Table: undo' },
         { '<C-r>', function() M.undo(buf, true) end, 'Table: redo' },
+        { 'n', function() M.search_next(buf, false) end, 'Table: next search match' },
+        { 'N', function() M.search_next(buf, true) end, 'Table: prev search match' },
         { '<Esc>', function() M.exit(buf, true) end, 'Table: leave table mode' },
         { 'q', function() M.exit(buf, true) end, 'Table: leave table mode' },
     }
@@ -245,11 +280,11 @@ end
 ---@param lnum integer 0-based
 ---@param win integer
 ---@param skip_refresh? boolean
-function M.enter(buf, tbl, lnum, win, skip_refresh)
+---@param col_override? integer
+function M.enter(buf, tbl, lnum, win, skip_refresh, col_override)
     local st = M.get(buf)
-    local keep_col = (st.active and st.active.table_start == tbl.start_row)
-            and st.active.col
-        or 1
+    local keep_col = col_override
+        or ((st.active and st.active.table_start == tbl.start_row) and st.active.col or 1)
     st.active = {
         lnum = lnum,
         col = math.max(1, math.min(keep_col, #tbl.cols)),
@@ -293,6 +328,7 @@ function M.exit(buf, suppress)
     st.edit = nil
     st.mode = 'inactive'
     st.active = nil
+    st.search_pos = nil
     restore_maps(buf, st)
     M.show_cursor(st)
     if st.saved.modifiable ~= nil then
@@ -334,10 +370,12 @@ function M.on_cursor(buf, win, enabled)
     end
     local pos = vim.api.nvim_win_get_cursor(win)
     local cur_lnum = pos[1] - 1
+    local cur_col = pos[2]
     local tbl = M.find_table(st.tables, cur_lnum)
     if not tbl then
         st.suppressed_start = nil
         st.last_lnum = cur_lnum
+        st.search_pos = nil
         if st.mode == 'navigate' then
             M.exit(buf, false)
         end
@@ -358,7 +396,14 @@ function M.on_cursor(buf, win, enabled)
             target_lnum = tbl.rows[1].lnum
         end
     end
-    M.enter(buf, tbl, target_lnum, win, true)
+    local col_override = nil ---@type integer?
+    if cur_col > 0 and target_lnum == cur_lnum then
+        col_override = col_for_byte(tbl, target_lnum, cur_col)
+        if vim.v.hlsearch == 1 and vim.fn.getreg('/') ~= '' then
+            st.search_pos = { target_lnum, cur_col }
+        end
+    end
+    M.enter(buf, tbl, target_lnum, win, true, col_override)
 end
 
 ---@param buf? integer
@@ -394,6 +439,7 @@ function M.move_col(buf, delta)
         return
     end
     st.active.col = math.max(1, math.min(st.active.col + delta, #tbl.cols))
+    st.search_pos = nil
     local win = M.win_for(buf)
     if win then
         M.refresh(buf, win)
@@ -433,6 +479,7 @@ function M.move_row(buf, delta)
     local next_lnum = tbl.rows[next_ri].lnum
     st.active.lnum = next_lnum
     st.last_lnum = next_lnum
+    st.search_pos = nil
     if win then
         st.internal_move = true
         vim.api.nvim_win_set_cursor(win, { next_lnum + 1, 0 })
@@ -452,6 +499,7 @@ function M.goto_col(buf, which)
         return
     end
     st.active.col = which == 'first' and 1 or #tbl.cols
+    st.search_pos = nil
     local win = M.win_for(buf)
     if win then
         M.refresh(buf, win)
@@ -473,11 +521,74 @@ function M.goto_row(buf, which)
         or tbl.rows[#tbl.rows].lnum
     st.active.lnum = target
     st.last_lnum = target
+    st.search_pos = nil
     local win = M.win_for(buf)
     if win then
         st.internal_move = true
         vim.api.nvim_win_set_cursor(win, { target + 1, 0 })
         M.refresh(buf, win)
+    end
+end
+
+---@param buf integer
+---@param reverse boolean
+function M.search_next(buf, reverse)
+    local st = M.states[buf]
+    if not st or not st.active then
+        return
+    end
+    local pat = vim.fn.getreg('/')
+    if not pat or pat == '' then
+        return
+    end
+    local win = M.win_for(buf)
+    if not win then
+        return
+    end
+
+    local forward = vim.v.searchforward == 1
+    if reverse then
+        forward = not forward
+    end
+
+    local start_lnum = st.active.lnum
+    local start_col = 0
+    if st.search_pos and st.search_pos[1] == start_lnum then
+        start_col = st.search_pos[2]
+    else
+        local tbl, ri = M.find_row(st.tables, start_lnum)
+        local cell = tbl and ri and tbl.rows[ri].cells[st.active.col]
+        if cell then
+            start_col = forward and cell.pipe_left_end or cell.pipe_right_start
+        end
+    end
+
+    local flags = (forward and '' or 'b') .. (vim.o.wrapscan and 'w' or 'W')
+    local match = { 0, 0 }
+    vim.api.nvim_win_call(win, function()
+        st.internal_move = true
+        vim.api.nvim_win_set_cursor(win, { start_lnum + 1, start_col })
+        match = vim.fn.searchpos(pat, flags)
+    end)
+
+    if match[1] == 0 then
+        st.internal_move = true
+        vim.api.nvim_win_set_cursor(win, { st.active.lnum + 1, 0 })
+        return
+    end
+
+    local m_lnum = match[1] - 1
+    local m_col = match[2] - 1
+    local m_tbl = M.find_table(st.tables, m_lnum)
+    if m_tbl and m_lnum ~= m_tbl.delim_row then
+        local m_col_idx = col_for_byte(m_tbl, m_lnum, m_col) or 1
+        st.search_pos = { m_lnum, m_col }
+        st.suppressed_start = nil
+        M.enter(buf, m_tbl, m_lnum, win, false, m_col_idx)
+    else
+        st.search_pos = nil
+        M.exit(buf, false)
+        vim.api.nvim_win_set_cursor(win, { match[1], m_col })
     end
 end
 

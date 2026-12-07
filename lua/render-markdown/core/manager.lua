@@ -93,6 +93,7 @@ function M.attach(buf)
         'BufWinEnter',
         'BufLeave',
         'CmdlineChanged',
+        'CmdlineLeave',
         'CursorHold',
         'CursorMoved',
         'DiffUpdated',
