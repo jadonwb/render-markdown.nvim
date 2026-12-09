@@ -351,7 +351,8 @@ end
 ---@param buf integer
 ---@param win integer
 ---@param enabled boolean
-function M.on_cursor(buf, win, enabled)
+---@param skip_refresh? boolean
+function M.on_cursor(buf, win, enabled, skip_refresh)
     local st = M.states[buf]
     if not st then
         return
@@ -366,7 +367,7 @@ function M.on_cursor(buf, win, enabled)
     local mode = vim.api.nvim_get_mode().mode
     if not enabled or mode ~= 'n' then
         if st.mode == 'navigate' then
-            M.exit(buf, false)
+            M.exit(buf, false, skip_refresh)
         end
         return
     end
@@ -382,7 +383,7 @@ function M.on_cursor(buf, win, enabled)
         st.last_lnum = cur_lnum
         st.search_pos = nil
         if st.mode == 'navigate' then
-            M.exit(buf, false)
+            M.exit(buf, false, skip_refresh)
         end
         return
     end
@@ -627,10 +628,11 @@ function M.search_next(buf, reverse)
         st.search_pos = { m_lnum, m_col }
         st.pending_search = nil
         st.suppressed_start = nil
-        M.enter(buf, m_tbl, m_lnum, win, false, m_col_idx)
+        M.enter(buf, m_tbl, m_lnum, win, true, m_col_idx)
         vim.api.nvim_win_call(win, function()
             vim.cmd('normal! zz')
         end)
+        M.refresh(buf, win)
     else
         local dest_line =
             vim.api.nvim_buf_get_lines(buf, m_lnum, m_lnum + 1, false)[1] or ''

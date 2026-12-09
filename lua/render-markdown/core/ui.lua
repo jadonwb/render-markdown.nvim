@@ -133,18 +133,42 @@ function Updater:run()
     then
         local pos = vim.api.nvim_win_get_cursor(self.win)
         if self.decorator:table_row_marks(pos[1] - 1) then
-            require('render-markdown.table').on_cursor(self.buf, self.win, true)
+            require('render-markdown.table').on_cursor(self.buf, self.win, true, true)
         end
     end
+    local has_tables = next(self.decorator:table_row_map()) ~= nil
+    local leftcol_ok = env.win.view(self.win).leftcol == 0
+        or (
+            self.config.pipe_table.interactive
+            and has_tables
+            and (
+                self.mode == 'c'
+                or self.decorator:table_row_marks(
+                    vim.api.nvim_win_get_cursor(self.win)[1] - 1
+                ) ~= nil
+            )
+        )
     local render = self.config.enabled
         and self.config.resolved:render(self.mode)
-        and env.win.view(self.win).leftcol == 0
+        and leftcol_ok
         and (self.config.render.diff or not env.win.get(self.win, 'diff'))
     log.buf('info', 'Render', self.buf, render)
     local next_state = render and 'rendered' or 'default'
     for _, win in ipairs(env.buf.wins(self.buf)) do
         for name, value in pairs(self.config.win_options) do
-            env.win.set(win, name, value[next_state])
+            if name == 'concealcursor' and render and self.config.pipe_table.interactive then
+                local pos = vim.api.nvim_win_get_cursor(win)
+                local on_table = self.decorator:table_row_marks(pos[1] - 1) ~= nil
+                local has_tables = next(self.decorator:table_row_map()) ~= nil
+                env.win.set(
+                    win,
+                    name,
+                    (on_table or (self.mode == 'c' and has_tables)) and 'nc'
+                        or value[next_state]
+                )
+            else
+                env.win.set(win, name, value[next_state])
+            end
         end
     end
     if not render then
@@ -474,7 +498,17 @@ function Updater:update_table_focus()
     end
     local table_nav = require('render-markdown.table')
     if self.config.pipe_table.interactive then
-        table_nav.on_cursor(self.buf, self.win, self.config.enabled)
+        table_nav.on_cursor(self.buf, self.win, self.config.enabled, true)
+        local cc = self.config.win_options.concealcursor
+        if cc and vim.api.nvim_win_is_valid(self.win) then
+            local pos = vim.api.nvim_win_get_cursor(self.win)
+            local on_table = row_map[pos[1] - 1] ~= nil
+            env.win.set(
+                self.win,
+                'concealcursor',
+                (on_table or self.mode == 'c') and 'nc' or cc.rendered
+            )
+        end
     end
     local active = table_nav.get_active(self.buf)
     local search_pos = table_nav.get_search_pos(self.buf)
@@ -741,6 +775,14 @@ function Updater:hide(extmark, range)
         -- mark has conceal value -> respect
         return conceal
     else
+        -- interactive tables stay rendered in normal and command ('/', '?') modes
+        if
+            conceal == 'table_border'
+            and self.config.pipe_table.interactive
+            and (self.mode == 'n' or self.mode == 'c')
+        then
+            return false
+        end
         -- mark has conceal element -> show if anti-conceal is ignored
         local ignore = self.config.anti_conceal.ignore[conceal]
         return not (ignore and env.mode.is(self.mode, ignore))

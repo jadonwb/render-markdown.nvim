@@ -92,6 +92,7 @@ function M.attach(buf)
     local events = {
         'BufWinEnter',
         'BufLeave',
+        'CmdlineEnter',
         'CmdlineChanged',
         'CmdlineLeave',
         'CursorHold',
@@ -129,6 +130,17 @@ function M.attach(buf)
             end
             local win = env.buf.win(buf)
             local event = args.event
+            if
+                event == 'CmdlineEnter'
+                and state.get(buf).pipe_table.interactive
+                and vim.api.nvim_win_is_valid(win)
+                and next(ui.get(buf):table_row_map()) ~= nil
+            then
+                local cmdtype = vim.fn.getcmdtype()
+                if cmdtype == '/' or cmdtype == '?' then
+                    env.win.set(win, 'concealcursor', 'nc')
+                end
+            end
             ui.update(buf, win, event, vim.tbl_contains(force, event))
         end,
     })

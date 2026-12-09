@@ -14,6 +14,11 @@ View.__index = View
 function View.new(buf)
     local self = setmetatable({}, View)
     self.buf = buf
+    local line_count = vim.api.nvim_buf_line_count(buf)
+    if line_count <= 1500 then
+        self.ranges = { { 0, line_count } }
+        return self
+    end
     local ranges = {} ---@type render.md.Range[]
     for _, win in ipairs(env.buf.wins(buf)) do
         ranges[#ranges + 1] = env.range(buf, win, 10)
