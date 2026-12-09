@@ -21,6 +21,7 @@
 ---@field yanked_row? string
 ---@field yanked_cell? string
 ---@field search_pos? integer[] { lnum_0based, col_0based }
+---@field pending_search? integer[] { lnum_0based, col_0based }
 
 local M = {}
 
@@ -402,7 +403,13 @@ function M.on_cursor(buf, win, enabled)
     end
     local col_override = nil ---@type integer?
     local from_search = false
-    if cur_col > 0 and target_lnum == cur_lnum then
+    if st.pending_search and st.pending_search[1] == target_lnum then
+        local pcol = st.pending_search[2]
+        st.pending_search = nil
+        col_override = col_for_byte(tbl, target_lnum, pcol)
+        st.search_pos = { target_lnum, pcol }
+        from_search = true
+    elseif cur_col > 0 and target_lnum == cur_lnum then
         col_override = col_for_byte(tbl, target_lnum, cur_col)
         if vim.v.hlsearch == 1 and vim.fn.getreg('/') ~= '' then
             st.search_pos = { target_lnum, cur_col }
@@ -598,15 +605,17 @@ function M.search_next(buf, reverse)
 
     local flags = (forward and '' or 'b') .. (vim.o.wrapscan and 'w' or 'W')
     local match = { 0, 0 }
-    vim.api.nvim_win_call(win, function()
-        st.internal_move = true
+    local saved_ei = vim.o.eventignore
+    vim.o.eventignore = 'CursorMoved,WinScrolled'
+    local ok = pcall(vim.api.nvim_win_call, win, function()
         vim.api.nvim_win_set_cursor(win, { start_lnum + 1, start_col })
         match = vim.fn.searchpos(pat, flags)
+        vim.api.nvim_win_set_cursor(win, { start_lnum + 1, 0 })
+        vim.fn.winrestview({ leftcol = 0 })
     end)
+    vim.o.eventignore = saved_ei
 
-    if match[1] == 0 then
-        st.internal_move = true
-        vim.api.nvim_win_set_cursor(win, { st.active.lnum + 1, 0 })
+    if not ok or match[1] == 0 then
         return
     end
 
@@ -616,19 +625,25 @@ function M.search_next(buf, reverse)
     if m_tbl and m_lnum ~= m_tbl.delim_row then
         local m_col_idx = col_for_byte(m_tbl, m_lnum, m_col) or 1
         st.search_pos = { m_lnum, m_col }
+        st.pending_search = nil
         st.suppressed_start = nil
         M.enter(buf, m_tbl, m_lnum, win, false, m_col_idx)
         vim.api.nvim_win_call(win, function()
             vim.cmd('normal! zz')
         end)
     else
-        -- Either outside any table or in a table outside the old viewport.
-        -- Exit table mode without a redundant refresh, jump & center, and let
-        -- non-forced refresh re-parse only if the new viewport wasn't covered.
+        local dest_line =
+            vim.api.nvim_buf_get_lines(buf, m_lnum, m_lnum + 1, false)[1] or ''
+        local looks_like_table = dest_line:match('^%s*>?%s*|') ~= nil
         st.search_pos = nil
+        st.pending_search = looks_like_table and { m_lnum, m_col } or nil
         M.exit(buf, false, true)
         vim.api.nvim_win_call(win, function()
-            vim.api.nvim_win_set_cursor(win, { match[1], m_col })
+            vim.api.nvim_win_set_cursor(
+                win,
+                { match[1], looks_like_table and 0 or m_col }
+            )
+            vim.fn.winrestview({ leftcol = 0 })
             vim.cmd('normal! zz')
         end)
         M.refresh(buf, win)
