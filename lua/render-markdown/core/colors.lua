@@ -130,6 +130,7 @@ function M.setup_table_focus()
         { 'TableBorderNormal', 'NvModeNormal', 'DiagnosticInfo' },
         { 'TableBorderInsert', 'NvModeInsert', 'DiagnosticOk' },
         { 'TableBorderVisual', 'NvModeVisual', 'Special' },
+        { 'TableBorderReplace', 'NvModeReplace', 'DiagnosticError' },
     }
     for _, spec in ipairs(mode_borders) do
         local m = vim.api.nvim_get_hl(0, { name = spec[2], link = false })

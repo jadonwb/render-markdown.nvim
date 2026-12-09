@@ -226,8 +226,6 @@ local function install_maps(buf, st)
         { '<C-r>', function() M.undo(buf, true) end, 'Table: redo' },
         { 'n', function() M.search_next(buf, false) end, 'Table: next search match' },
         { 'N', function() M.search_next(buf, true) end, 'Table: prev search match' },
-        { '<Esc>', function() M.exit(buf, true) end, 'Table: leave table mode' },
-        { 'q', function() M.exit(buf, true) end, 'Table: leave table mode' },
     }
 
     local saved = {}

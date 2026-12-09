@@ -106,8 +106,10 @@ function M.open(buf, start_mode)
     local normal_hl = row.is_header and 'RenderMarkdownTableHead' or 'Normal'
     local function border_hl_for(m)
         local c = (m or ''):sub(1, 1)
-        if c == 'i' or c == 'R' then
+        if c == 'i' then
             return 'RenderMarkdownTableBorderInsert'
+        elseif c == 'R' or c == 'r' then
+            return 'RenderMarkdownTableBorderReplace'
         elseif c == 'v' or c == 'V' or c == '\22' or c == 's' then
             return 'RenderMarkdownTableBorderVisual'
         end
@@ -187,7 +189,7 @@ function M.open(buf, start_mode)
         M.cancel(buf)
     end, kopts)
     local function commit_and_save()
-        M.commit(buf, 0)
+        M.commit(buf, 0, true)
         if
             vim.api.nvim_buf_is_valid(buf)
             and vim.api.nvim_buf_get_name(buf) ~= ''
@@ -195,6 +197,10 @@ function M.open(buf, start_mode)
             vim.api.nvim_buf_call(buf, function()
                 vim.cmd('silent update')
             end)
+        end
+        local w = nav.win_for(buf)
+        if w then
+            nav.force_refresh(buf, w)
         end
     end
     vim.keymap.set({ 'n', 'i', 'v' }, '<C-s>', commit_and_save, kopts)
@@ -234,7 +240,8 @@ end
 
 ---@param buf integer
 ---@param step integer 0 = stay, 1 = next cell, -1 = prev cell
-function M.commit(buf, step)
+---@param skip_refresh? boolean
+function M.commit(buf, step, skip_refresh)
     local nav = require('render-markdown.table')
     local st = nav.peek(buf)
     if not st or not st.edit then
@@ -295,7 +302,7 @@ function M.commit(buf, step)
     end
 
     local win = nav.win_for(buf)
-    if win then
+    if win and not skip_refresh then
         nav.force_refresh(buf, win)
         if step ~= 0 then
             vim.schedule(function()
