@@ -125,6 +125,27 @@ function M.setup_table_focus()
             default = true,
         })
     end
+
+    local mode_borders = {
+        { 'TableBorderNormal', 'NvModeNormal', 'DiagnosticInfo' },
+        { 'TableBorderInsert', 'NvModeInsert', 'DiagnosticOk' },
+        { 'TableBorderVisual', 'NvModeVisual', 'Special' },
+    }
+    for _, spec in ipairs(mode_borders) do
+        local m = vim.api.nvim_get_hl(0, { name = spec[2], link = false })
+        if m and (m.bg or m.ctermbg) then
+            vim.api.nvim_set_hl(0, M.prefix .. spec[1], {
+                fg = m.bg,
+                ctermfg = m.ctermbg,
+                default = true,
+            })
+        else
+            vim.api.nvim_set_hl(0, M.prefix .. spec[1], {
+                link = spec[3],
+                default = true,
+            })
+        end
+    end
 end
 
 ---@private

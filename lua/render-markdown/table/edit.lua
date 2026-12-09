@@ -69,10 +69,13 @@ function M.open(buf, start_mode)
     end
 
     local value = start_mode == 'change' and '' or cell.raw_text
-    local width = math.max(10, col_meta.width - 2 * tbl.padding)
-    local max_w = math.max(10, vim.api.nvim_win_get_width(win) - col_meta.screen_col - 2)
-    width = math.min(width, max_w)
-    local height = math.max(row.height, wrapped_height(value, width))
+    local pad = tbl.padding
+    local box_w = math.max(10, col_meta.width)
+    local border_col = math.max(0, col_meta.box_start - 1)
+    local max_w = math.max(10, vim.api.nvim_win_get_width(win) - border_col - 2)
+    box_w = math.min(box_w, max_w)
+    local text_w = math.max(4, box_w - pad)
+    local height = math.max(row.height, wrapped_height(value, text_w))
 
     local ebuf = vim.api.nvim_create_buf(false, true)
     vim.bo[ebuf].bufhidden = 'wipe'
@@ -93,25 +96,60 @@ function M.open(buf, start_mode)
         row_idx = ri,
         col = st.active.col,
         orig = cell.raw_text,
-        width = width,
+        width = text_w,
         min_height = row.height,
+        is_header = row.is_header,
     }
+    -- Clear the underlying cell focus fill while editing inside the float.
+    nav.refresh(buf, win)
+
+    local normal_hl = row.is_header and 'RenderMarkdownTableHead' or 'Normal'
+    local function border_hl_for(m)
+        local c = (m or ''):sub(1, 1)
+        if c == 'i' or c == 'R' then
+            return 'RenderMarkdownTableBorderInsert'
+        elseif c == 'v' or c == 'V' or c == '\22' or c == 's' then
+            return 'RenderMarkdownTableBorderVisual'
+        end
+        return 'RenderMarkdownTableBorderNormal'
+    end
 
     local ewin = vim.api.nvim_open_win(ebuf, true, {
         relative = 'cursor',
-        row = 0,
-        col = col_meta.screen_col,
-        width = width,
+        row = -1,
+        col = border_col,
+        width = box_w,
         height = height,
         style = 'minimal',
-        border = 'none',
+        border = 'single',
     })
     st.edit.ewin = ewin
     vim.wo[ewin].wrap = true
     vim.wo[ewin].linebreak = true
     vim.wo[ewin].conceallevel = 0
-    vim.wo[ewin].winhighlight = 'Normal:RenderMarkdownTableEdit'
+    if pad > 0 then
+        vim.wo[ewin].statuscolumn = string.rep(' ', pad)
+    end
+    local init_mode = start_mode == 'normal' and 'n' or 'i'
+    vim.wo[ewin].winhighlight = ('Normal:%s,FloatBorder:%s'):format(
+        normal_hl,
+        border_hl_for(init_mode)
+    )
     nav.show_cursor(st)
+
+    vim.api.nvim_create_autocmd('ModeChanged', {
+        buffer = ebuf,
+        callback = function()
+            if not vim.api.nvim_win_is_valid(ewin) then
+                return
+            end
+            local m = vim.api.nvim_get_mode().mode
+            vim.wo[ewin].winhighlight = ('Normal:%s,FloatBorder:%s'):format(
+                normal_hl,
+                border_hl_for(m)
+            )
+        end,
+    })
 
     local function sync_height()
         if not st.edit or st.edit.ewin ~= ewin or not vim.api.nvim_win_is_valid(ewin) then
@@ -129,10 +167,10 @@ function M.open(buf, start_mode)
     })
 
     local kopts = { buffer = ebuf, nowait = true, silent = true }
-    vim.keymap.set('n', 'j', 'gj', kopts)
-    vim.keymap.set('n', 'k', 'gk', kopts)
-    vim.keymap.set('n', '<Down>', 'gj', kopts)
-    vim.keymap.set('n', '<Up>', 'gk', kopts)
+    vim.keymap.set({ 'n', 'x' }, 'j', 'gj', kopts)
+    vim.keymap.set({ 'n', 'x' }, 'k', 'gk', kopts)
+    vim.keymap.set({ 'n', 'x' }, '<Down>', 'gj', kopts)
+    vim.keymap.set({ 'n', 'x' }, '<Up>', 'gk', kopts)
     vim.keymap.set({ 'n', 'i' }, '<CR>', function()
         M.commit(buf, 0)
     end, kopts)

@@ -60,7 +60,7 @@ end
 ---@return render.md.table.Active?
 function M.get_active(buf)
     local st = M.states[buf]
-    if st and st.mode ~= 'inactive' then
+    if st and st.mode == 'navigate' then
         return st.active
     end
     return nil
