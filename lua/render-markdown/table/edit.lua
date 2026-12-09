@@ -190,18 +190,6 @@ function M.open(buf, start_mode)
     end, kopts)
     local function commit_and_save()
         M.commit(buf, 0, true)
-        if
-            vim.api.nvim_buf_is_valid(buf)
-            and vim.api.nvim_buf_get_name(buf) ~= ''
-        then
-            vim.api.nvim_buf_call(buf, function()
-                vim.cmd('silent update')
-            end)
-        end
-        local w = nav.win_for(buf)
-        if w then
-            nav.force_refresh(buf, w)
-        end
     end
     vim.keymap.set({ 'n', 'i', 'v' }, '<C-s>', commit_and_save, kopts)
     vim.keymap.set({ 'n', 'i', 'v' }, '<C-S-s>', commit_and_save, kopts)
@@ -240,8 +228,8 @@ end
 
 ---@param buf integer
 ---@param step integer 0 = stay, 1 = next cell, -1 = prev cell
----@param skip_refresh? boolean
-function M.commit(buf, step, skip_refresh)
+---@param save? boolean save parent buffer while keeping float over cell until re-rendered
+function M.commit(buf, step, save)
     local nav = require('render-markdown.table')
     local st = nav.peek(buf)
     if not st or not st.edit then
@@ -254,16 +242,15 @@ function M.commit(buf, step, skip_refresh)
             and vim.api.nvim_buf_get_lines(ed.ebuf, 0, -1, false)
         or { ed.orig }
     local new_val = escape_cell(table.concat(lines, ' '))
+    local changed = new_val ~= ed.orig
 
-    if ed.ewin and vim.api.nvim_win_is_valid(ed.ewin) then
-        pcall(vim.api.nvim_win_close, ed.ewin, true)
-    end
-
+    -- Write (and optionally save) while the float still covers the cell so the
+    -- stale extmark underneath never flashes before the re-parse finishes.
     local tbl, ri = nav.find_row(st.tables, ed.lnum)
-    if tbl and ri then
+    if tbl and ri and changed then
         local row = tbl.rows[ri]
         local cell = row.cells[ed.col]
-        if cell and new_val ~= ed.orig then
+        if cell then
             local replacement = new_val == '' and '  ' or (' ' .. new_val .. ' ')
             local was_mod = vim.bo[buf].modifiable
             vim.bo[buf].modifiable = true
@@ -279,7 +266,15 @@ function M.commit(buf, step, skip_refresh)
         end
     end
 
-    back_to_navigate(buf, st)
+    if
+        save
+        and vim.api.nvim_buf_is_valid(buf)
+        and vim.api.nvim_buf_get_name(buf) ~= ''
+    then
+        vim.api.nvim_buf_call(buf, function()
+            vim.cmd('silent update')
+        end)
+    end
 
     if step ~= 0 and tbl and ri then
         local next_col = ed.col + step
@@ -294,22 +289,31 @@ function M.commit(buf, step, skip_refresh)
         st.active.col = next_col
         st.active.lnum = tbl.rows[next_ri].lnum
         st.last_lnum = st.active.lnum
-        local win = nav.win_for(buf)
-        if win then
-            st.internal_move = true
-            vim.api.nvim_win_set_cursor(win, { st.active.lnum + 1, 0 })
-        end
     end
 
-    local win = nav.win_for(buf)
-    if win and not skip_refresh then
-        nav.force_refresh(buf, win)
+    local function close_and_focus()
+        if ed.ewin and vim.api.nvim_win_is_valid(ed.ewin) then
+            pcall(vim.api.nvim_win_close, ed.ewin, true)
+        end
+        back_to_navigate(buf, st)
         if step ~= 0 then
             vim.schedule(function()
                 if st.mode == 'navigate' then
                     M.open(buf, 'insert_end')
                 end
             end)
+        end
+    end
+
+    local win = nav.win_for(buf)
+    if win and (changed or save) then
+        vim.cmd('stopinsert')
+        st.mode = 'navigate'
+        nav.force_refresh(buf, win, close_and_focus)
+    else
+        close_and_focus()
+        if win then
+            nav.refresh(buf, win)
         end
     end
 end

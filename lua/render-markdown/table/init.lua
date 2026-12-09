@@ -155,9 +155,10 @@ end
 
 ---@param buf integer
 ---@param win integer
-function M.force_refresh(buf, win)
+---@param on_done? fun()
+function M.force_refresh(buf, win, on_done)
     local ui = require('render-markdown.core.ui')
-    ui.update(buf, win, 'TableEdit', true)
+    ui.update(buf, win, 'TableEdit', true, on_done)
 end
 
 ---@param buf integer

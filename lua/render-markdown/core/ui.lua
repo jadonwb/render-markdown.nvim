@@ -56,15 +56,17 @@ end
 ---@param win integer
 ---@param event string
 ---@param force boolean
-function M.update(buf, win, event, force)
+---@param on_done? fun()
+function M.update(buf, win, event, force, on_done)
     log.buf('info', 'Update', buf, event, ('force %s'):format(force))
-    M.updater.new(buf, win, force):start()
+    M.updater.new(buf, win, force, on_done):start()
 end
 
 ---@class render.md.ui.Updater
 ---@field private buf integer
 ---@field private win integer
 ---@field private force boolean
+---@field private on_done? fun()
 ---@field private decorator render.md.Decorator
 ---@field private config render.md.buf.Config
 ---@field private mode string
@@ -74,19 +76,31 @@ Updater.__index = Updater
 ---@param buf integer
 ---@param win integer
 ---@param force boolean
+---@param on_done? fun()
 ---@return render.md.ui.Updater
-function Updater.new(buf, win, force)
+function Updater.new(buf, win, force, on_done)
     local self = setmetatable({}, Updater)
     self.buf = buf
     self.win = win
     self.force = force
+    self.on_done = on_done
     self.decorator = M.get(buf)
     self.config = state.get(buf)
     return self
 end
 
+---@private
+function Updater:finish()
+    local cb = self.on_done
+    if cb then
+        self.on_done = nil
+        cb()
+    end
+end
+
 function Updater:start()
     if not env.valid(self.buf, self.win) then
+        self:finish()
         return
     end
     self.decorator:schedule(
@@ -123,6 +137,7 @@ end
 ---@private
 function Updater:run()
     if not env.valid(self.buf, self.win) then
+        self:finish()
         return
     end
     self.mode = env.mode.get() -- mode is only available after this point
@@ -152,6 +167,7 @@ function Updater:run()
     if not render then
         require('render-markdown.table').exit(self.buf, false)
         self:clear()
+        self:finish()
     else
         self:render()
     end
@@ -170,6 +186,7 @@ function Updater:render()
     if self:changed() then
         self:parse(function(extmarks)
             if not extmarks then
+                self:finish()
                 return
             end
             local initial = self.decorator:initial()
@@ -184,9 +201,11 @@ function Updater:render()
                 state.on.initial({ buf = self.buf, win = self.win })
             end
             self:display()
+            self:finish()
         end)
     else
         self:display()
+        self:finish()
     end
 end
 
