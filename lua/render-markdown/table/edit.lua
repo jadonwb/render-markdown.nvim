@@ -266,14 +266,17 @@ function M.commit(buf, step, save)
         end
     end
 
-    if
-        save
-        and vim.api.nvim_buf_is_valid(buf)
-        and vim.api.nvim_buf_get_name(buf) ~= ''
-    then
-        vim.api.nvim_buf_call(buf, function()
-            vim.cmd('silent update')
-        end)
+    local function close_float()
+        if ed.ewin and vim.api.nvim_win_is_valid(ed.ewin) then
+            pcall(vim.api.nvim_win_close, ed.ewin, true)
+        end
+        if step ~= 0 then
+            vim.schedule(function()
+                if st.mode == 'navigate' then
+                    M.open(buf, 'insert_end')
+                end
+            end)
+        end
     end
 
     if step ~= 0 and tbl and ri then
@@ -291,27 +294,26 @@ function M.commit(buf, step, save)
         st.last_lnum = st.active.lnum
     end
 
-    local function close_and_focus()
-        if ed.ewin and vim.api.nvim_win_is_valid(ed.ewin) then
-            pcall(vim.api.nvim_win_close, ed.ewin, true)
-        end
-        back_to_navigate(buf, st)
-        if step ~= 0 then
-            vim.schedule(function()
-                if st.mode == 'navigate' then
-                    M.open(buf, 'insert_end')
-                end
-            end)
-        end
+    -- Switch focus back to the main window BEFORE saving/re-parsing so
+    -- render-markdown measures the real window, while keeping the float
+    -- visually over the cell until the updated extmarks are painted.
+    back_to_navigate(buf, st)
+
+    if
+        save
+        and vim.api.nvim_buf_is_valid(buf)
+        and vim.api.nvim_buf_get_name(buf) ~= ''
+    then
+        vim.api.nvim_buf_call(buf, function()
+            vim.cmd('silent update')
+        end)
     end
 
     local win = nav.win_for(buf)
     if win and (changed or save) then
-        vim.cmd('stopinsert')
-        st.mode = 'navigate'
-        nav.force_refresh(buf, win, close_and_focus)
+        nav.force_refresh(buf, win, close_float)
     else
-        close_and_focus()
+        close_float()
         if win then
             nav.refresh(buf, win)
         end
