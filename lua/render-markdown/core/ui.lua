@@ -15,6 +15,10 @@ M.ns = vim.api.nvim_create_namespace('render-markdown.nvim')
 ---@type table<integer, render.md.Decorator>
 M.cache = {}
 
+---@private
+---@type table<integer, boolean>
+M.running = {}
+
 ---called from state on setup
 function M.setup()
     -- clear marks and reset cache
@@ -86,8 +90,32 @@ function Updater:start()
         self:finish()
         return
     end
+    local changed = self:changed()
+    -- When buffer content and parsed range are unchanged (cursor/mode/search
+    -- movement), update synchronously before Neovim paints the next frame so
+    -- concealcursor, table focus borders, and search centering never flash a
+    -- stale intermediate frame.
+    if
+        not changed
+        and not self.force
+        and not self.decorator:initial()
+        and not vim.in_fast_event()
+        and not M.running[self.buf]
+    then
+        M.running[self.buf] = true
+        local ok, err = pcall(
+            log.runtime('update', function()
+                self:run()
+            end)
+        )
+        M.running[self.buf] = nil
+        if not ok then
+            error(err)
+        end
+        return
+    end
     self.decorator:schedule(
-        self:changed() and not self.force and not env.buf.empty(self.buf),
+        changed and not self.force and not env.buf.empty(self.buf),
         self.config.debounce,
         log.runtime('update', function()
             self:run()
