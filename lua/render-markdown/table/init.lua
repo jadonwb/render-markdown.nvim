@@ -227,6 +227,8 @@ local function install_maps(buf, st)
         { '<C-r>', function() M.undo(buf, true) end, 'Table: redo' },
         { 'n', function() M.search_next(buf, false) end, 'Table: next search match' },
         { 'N', function() M.search_next(buf, true) end, 'Table: prev search match' },
+        { '*', function() M.search_cell(buf, true) end, 'Table: search cell forward' },
+        { '#', function() M.search_cell(buf, false) end, 'Table: search cell backward' },
     }
 
     local saved = {}
@@ -396,13 +398,20 @@ function M.on_cursor(buf, win, enabled)
         end
     end
     local col_override = nil ---@type integer?
+    local from_search = false
     if cur_col > 0 and target_lnum == cur_lnum then
         col_override = col_for_byte(tbl, target_lnum, cur_col)
         if vim.v.hlsearch == 1 and vim.fn.getreg('/') ~= '' then
             st.search_pos = { target_lnum, cur_col }
+            from_search = true
         end
     end
     M.enter(buf, tbl, target_lnum, win, true, col_override)
+    if from_search and vim.api.nvim_win_is_valid(win) then
+        vim.api.nvim_win_call(win, function()
+            vim.cmd('normal! zz')
+        end)
+    end
 end
 
 ---@param buf? integer
@@ -530,6 +539,27 @@ function M.goto_row(buf, which)
 end
 
 ---@param buf integer
+---@param forward boolean
+function M.search_cell(buf, forward)
+    local st = M.states[buf]
+    if not st or not st.active then
+        return
+    end
+    local tbl, ri = M.find_row(st.tables, st.active.lnum)
+    local cell = tbl and ri and tbl.rows[ri].cells[st.active.col]
+    if not cell or cell.raw_text == '' then
+        return
+    end
+    -- Strip outer backticks if it's an inline code cell, then escape regex.
+    local term = cell.raw_text:gsub('^`(.+)`$', '%1')
+    local escaped = vim.fn.escape(term, '\\/.*$^~[]')
+    vim.fn.setreg('/', escaped)
+    vim.v.searchforward = forward and 1 or 0
+    vim.cmd('let v:hlsearch = 1')
+    M.search_next(buf, false)
+end
+
+---@param buf integer
 ---@param reverse boolean
 function M.search_next(buf, reverse)
     local st = M.states[buf]
@@ -545,6 +575,7 @@ function M.search_next(buf, reverse)
         return
     end
 
+    vim.cmd('let v:hlsearch = 1')
     local forward = vim.v.searchforward == 1
     if reverse then
         forward = not forward
@@ -584,10 +615,21 @@ function M.search_next(buf, reverse)
         st.search_pos = { m_lnum, m_col }
         st.suppressed_start = nil
         M.enter(buf, m_tbl, m_lnum, win, false, m_col_idx)
+        vim.api.nvim_win_call(win, function()
+            vim.cmd('normal! zz')
+        end)
     else
+        -- Either outside any table or in a table outside the old viewport.
+        -- Exit table mode, jump to the match, center it, and force a render;
+        -- if the destination is an unparsed table, Updater:run() will parse
+        -- the new viewport and automatically enter table mode on the matched cell.
         st.search_pos = nil
         M.exit(buf, false)
-        vim.api.nvim_win_set_cursor(win, { match[1], m_col })
+        vim.api.nvim_win_call(win, function()
+            vim.api.nvim_win_set_cursor(win, { match[1], m_col })
+            vim.cmd('normal! zz')
+        end)
+        M.force_refresh(buf, win)
     end
 end
 

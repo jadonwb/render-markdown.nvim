@@ -28,8 +28,6 @@ end
 
 ---@protected
 function Render:run()
-    self:delimiter()
-
     if
         self.config.interactive
         and self.data.layout.wrap
@@ -39,24 +37,19 @@ function Render:run()
         return
     end
 
+    self:delimiter()
+
     for i, row in ipairs(self.data.rows) do
         local lines = nil ---@type render.md.mark.Line[]?
-        local inline_wrap = false
-        local wrap_meta = nil ---@type render.md.table.WrapMeta?
         if self.data.layout.wrap and not self:row_fits(row) then
-            if self.config.cell ~= 'overlay' then
-                inline_wrap = true
-                lines, wrap_meta = self:wrapped_row_inline(row)
-            else
-                lines = self:wrapped_row(row)
-            end
+            lines = self:wrapped_row(row)
         else
             self:row(row)
         end
 
         if self.data.layout.valid and self:border_equal(row) then
             if i == 1 and self.config.border_enabled then
-                self:border_row(row, 'above', inline_wrap and nil or lines)
+                self:border_row(row, 'above', lines)
             elseif i == #self.data.rows and self.config.border_enabled then
                 self:border_row(row, 'below', lines)
             elseif i > 1 and i < #self.data.rows and self.config.grid then
@@ -64,11 +57,7 @@ function Render:run()
             end
         end
 
-        if inline_wrap and wrap_meta then
-            if (lines and #lines > 0) or #wrap_meta.cells > 0 then
-                self.marks:table_wrap(self.config, row.node, lines, wrap_meta)
-            end
-        elseif lines then
+        if lines then
             self.marks:replace(self.config, row.node, lines)
         end
     end
@@ -88,30 +77,7 @@ function Render:delimiter()
     local delimiter = self:border_line('body', { delimiter = true })
 
     local line = self:line()
-    if self.config.interactive and self.data.layout.wrap then
-        -- The indent handler (and any blockquote prefix before delim.start_col)
-        -- already renders on this line; only conceal the raw delimiter itself.
-        line:extend(delimiter)
-        local _, raw = delim:line('first', 0)
-        local raw_len = raw and #raw or delim.end_col
-        if raw_len > delim.start_col then
-            self.marks:add(
-                self.config,
-                'table_border',
-                delim.start_row,
-                delim.start_col,
-                {
-                    priority = 200,
-                    end_col = raw_len,
-                    conceal = '',
-                }
-            )
-        end
-        self.marks:add(self.config, 'table_border', delim.start_row, raw_len, {
-            virt_text = line:get(),
-            virt_text_pos = 'inline',
-        })
-    elseif replace then
+    if replace then
         line:extend(self.data.prefixes[delim.start_row])
         line:extend(delimiter)
         self.marks:replace(self.config, delim, { line:get() })
@@ -131,6 +97,7 @@ end
 ---@field end_row integer
 ---@field delim_row integer
 ---@field padding integer
+---@field prefix_w integer
 ---@field cols render.md.table.MetaCol[]
 ---@field rows render.md.table.MetaRow[]
 
@@ -156,7 +123,7 @@ end
 ---@field table_meta render.md.table.TableMeta
 ---@field row_idx integer
 ---@field height integer
----@field kind 'first'|'rest'
+---@field kind 'first'|'rest'|'top'|'delim'
 
 ---@private
 function Render:run_interactive()
@@ -186,9 +153,40 @@ function Render:run_interactive()
         end_row = last_row.node.start_row,
         delim_row = self.data.delim.start_row,
         padding = padding,
+        prefix_w = prefix_w,
         cols = meta_cols,
         rows = {},
     }
+
+    -- Interactive delimiter row: keep indent/blockquote prefix before
+    -- delim.start_col intact, conceal only the raw delimiter, and tag with
+    -- kind = 'delim' so focus borders can highlight the active column span.
+    local delim = self.data.delim
+    local delimiter = self:border_line('body', { delimiter = true })
+    local _, delim_raw = delim:line('first', 0)
+    local delim_raw_len = delim_raw and #delim_raw or delim.end_col
+    if delim_raw_len > delim.start_col then
+        self.marks:add(
+            self.config,
+            'table_border',
+            delim.start_row,
+            delim.start_col,
+            {
+                priority = 200,
+                end_col = delim_raw_len,
+                conceal = '',
+            }
+        )
+    end
+    self.marks:table_row(self.config, delim.start_row, delim_raw_len, {
+        virt_text = delimiter,
+        virt_text_pos = 'inline',
+    }, {
+        table_meta = table_meta,
+        row_idx = 0,
+        height = 1,
+        kind = 'delim',
+    })
 
     for i, row in ipairs(self.data.rows) do
         local lines = self:wrapped_row(row)
@@ -240,7 +238,20 @@ function Render:run_interactive()
 
         if self.data.layout.valid and self:border_equal(row) then
             if i == 1 and self.config.border_enabled then
-                self:border_row(row, 'above', nil)
+                local top_line = self:indent()
+                    :line(true)
+                    :pad(self.data.layout.col)
+                    :extend(self:border_line('above', {}))
+                    :get()
+                self.marks:table_row(self.config, lnum, 0, {
+                    virt_lines = { top_line },
+                    virt_lines_above = true,
+                }, {
+                    table_meta = table_meta,
+                    row_idx = 1,
+                    height = 1,
+                    kind = 'top',
+                })
             elseif i == #self.data.rows and self.config.border_enabled then
                 self:border_row(row, 'below', rest)
             elseif i > 1 and i < #self.data.rows and self.config.grid then
@@ -361,244 +372,6 @@ function Render:wrapped_row(row)
         lines[#lines + 1] = line:get()
     end
     return lines
-end
-
----@class render.md.table.WrapMeta
----@field cells render.md.table.WrapCell[]
-
----@class render.md.table.WrapCell
----@field overflow_start integer
----@field overflow_end integer
----@field fragments render.md.table.WrapFragment[]
-
----@class render.md.table.WrapFragment
----@field virt_line_idx integer
----@field vcol_offset integer
----@field units render.md.table.Unit[]
-
----Render fragment 1 of each cell in-place on the real buffer line (so the real
----cursor sits accurately on line 1) and put continuation fragments 2..N in
----virt_lines below, recording byte-to-visual-column metadata for a virtual
----cursor on continuation lines.
----@private
----@param row render.md.table.Row
----@return render.md.mark.Line[], render.md.table.WrapMeta
-function Render:wrapped_row_inline(row)
-    local prefixes = self.data.prefixes
-    local padding = self.config.padding
-    local icon = self.config.border[10]
-    local header = row.node.type == 'pipe_table_header'
-    local highlight = header and self.config.head or self.config.row
-
-    for _, pipe in ipairs(row.pipes) do
-        self.marks:over(self.config, 'table_border', pipe, {
-            virt_text = { { icon, highlight } },
-            virt_text_pos = 'overlay',
-        })
-    end
-
-    local cell_frags = {} ---@type render.md.table.Fragment[][]
-    local cell_meta = {} ---@type table<integer, render.md.table.WrapCell>
-    local wrap_cells = {} ---@type render.md.table.WrapCell[]
-    local height = 1
-
-    for i, cell in ipairs(row.cells) do
-        local col = self.data.cols[i]
-        local units = assert(cell.units, 'missing cell units')
-        local fragments = Parser.wrap_fragments(units, col.width - 2 * padding)
-        cell_frags[i] = fragments
-        height = math.max(height, #fragments)
-
-        local pipe_left = row.pipes[i]
-        local pipe_right = row.pipes[i + 1]
-        local frag1 = fragments[1]
-
-        if #frag1.units == 0 then
-            local raw_total = pipe_right.start_col - pipe_left.end_col
-            local diff = col.width - raw_total
-            if diff > 0 then
-                self.marks:add(
-                    self.config,
-                    'table_border',
-                    row.node.start_row,
-                    pipe_right.start_col,
-                    {
-                        priority = 0,
-                        virt_text = self:line():pad(diff):get(),
-                        virt_text_pos = 'inline',
-                    }
-                )
-            elseif diff < 0 then
-                self.marks:add(
-                    self.config,
-                    'table_border',
-                    row.node.start_row,
-                    pipe_left.end_col,
-                    {
-                        priority = 0,
-                        end_col = pipe_left.end_col - diff,
-                        conceal = '',
-                    }
-                )
-            end
-        else
-            local extra = col.width - 2 * padding - frag1.width
-            local align_left = col.alignment == Parser.Alignment.right and extra
-                or col.alignment == Parser.Alignment.center and math.floor(
-                    extra / 2
-                )
-                or 0
-            local want_left = padding + align_left
-            local want_right = padding + extra - align_left
-
-            local left_spaces = str.spaces('start', cell.node.text)
-            local right_spaces = str.spaces('end', cell.node.text)
-            local content_start = cell.node.start_col + left_spaces
-            local content_end = cell.node.end_col - right_spaces
-
-            -- Left padding adjustment
-            local raw_left = math.max(content_start - pipe_left.end_col, 0)
-            local left_diff = want_left - raw_left
-            if left_diff > 0 then
-                self.marks:add(
-                    self.config,
-                    'table_border',
-                    row.node.start_row,
-                    pipe_left.end_col,
-                    {
-                        priority = 0,
-                        virt_text = self:line():pad(left_diff):get(),
-                        virt_text_pos = 'inline',
-                    }
-                )
-            elseif left_diff < 0 then
-                self.marks:add(
-                    self.config,
-                    'table_border',
-                    row.node.start_row,
-                    pipe_left.end_col,
-                    {
-                        priority = 0,
-                        end_col = pipe_left.end_col - left_diff,
-                        conceal = '',
-                    }
-                )
-            end
-
-            if #fragments > 1 then
-                local split_col = content_start
-                for _, unit in ipairs(frag1.units) do
-                    if unit.end_col and unit.end_col > split_col then
-                        split_col = unit.end_col
-                    end
-                end
-                local overflow_end = pipe_right.start_col
-                if split_col < overflow_end then
-                    self.marks:add(
-                        self.config,
-                        'table_border',
-                        row.node.start_row,
-                        split_col,
-                        {
-                            priority = 200,
-                            end_col = overflow_end,
-                            conceal = '',
-                        }
-                    )
-                end
-                if want_right > 0 then
-                    self.marks:add(
-                        self.config,
-                        'table_border',
-                        row.node.start_row,
-                        pipe_right.start_col,
-                        {
-                            priority = 0,
-                            virt_text = self:line():pad(want_right):get(),
-                            virt_text_pos = 'inline',
-                        }
-                    )
-                end
-                local meta = {
-                    overflow_start = split_col,
-                    overflow_end = overflow_end,
-                    fragments = {},
-                }
-                cell_meta[i] = meta
-                wrap_cells[#wrap_cells + 1] = meta
-            else
-                local raw_right = math.max(pipe_right.start_col - content_end, 0)
-                local right_diff = want_right - raw_right
-                if right_diff > 0 then
-                    self.marks:add(
-                        self.config,
-                        'table_border',
-                        row.node.start_row,
-                        pipe_right.start_col,
-                        {
-                            priority = 0,
-                            virt_text = self:line():pad(right_diff):get(),
-                            virt_text_pos = 'inline',
-                        }
-                    )
-                elseif right_diff < 0 then
-                    self.marks:add(
-                        self.config,
-                        'table_border',
-                        row.node.start_row,
-                        pipe_right.start_col + right_diff,
-                        {
-                            priority = 0,
-                            end_col = pipe_right.start_col,
-                            conceal = '',
-                        }
-                    )
-                end
-            end
-        end
-    end
-
-    local lines = {} ---@type render.md.mark.Line[]
-    local prefix = prefixes[row.node.start_row] or {}
-    local prefix_w = str.line_width(prefix)
-    local icon_w = str.width(icon)
-
-    for fragment = 2, height do
-        local line = self:line():extend(prefix):text(icon, highlight)
-        local vcol = prefix_w + icon_w
-        local virt_line_idx = fragment - 1
-        for i, col in ipairs(self.data.cols) do
-            local frag = cell_frags[i][fragment]
-            local frag_line = frag and frag.line or {}
-            local frag_w = frag and frag.width or 0
-            local extra = col.width - 2 * padding - frag_w
-            local align_left = col.alignment == Parser.Alignment.right and extra
-                or col.alignment == Parser.Alignment.center and math.floor(
-                    extra / 2
-                )
-                or 0
-            local aligned = Parser.align(
-                frag_line,
-                col.width,
-                col.alignment,
-                padding,
-                highlight
-            )
-            if frag and cell_meta[i] then
-                cell_meta[i].fragments[#cell_meta[i].fragments + 1] = {
-                    virt_line_idx = virt_line_idx,
-                    vcol_offset = vcol + padding + align_left,
-                    units = frag.units,
-                }
-            end
-            line:extend(aligned)
-            line:text(icon, highlight)
-            vcol = vcol + col.width + icon_w
-        end
-        lines[#lines + 1] = line:get()
-    end
-
-    return lines, { cells = wrap_cells }
 end
 
 ---@private

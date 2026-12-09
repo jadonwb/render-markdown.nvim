@@ -8,7 +8,6 @@ local log = require('render-markdown.core.log')
 ---@field start_col integer
 ---@field opts render.md.mark.Opts
 ---@field replace? render.md.mark.Line[]
----@field table_wrap? render.md.table.WrapMeta
 ---@field table_row? render.md.table.RowMeta
 
 ---@alias render.md.mark.Conceal boolean|render.md.Element
@@ -89,23 +88,6 @@ function Marks:replace(config, node, lines)
             conceal_lines = '',
         },
         replace = lines,
-    })
-end
-
----@param config render.md.base.Config
----@param node render.md.Node
----@param lines? render.md.mark.Line[]
----@param table_wrap render.md.table.WrapMeta
-function Marks:table_wrap(config, node, lines, table_wrap)
-    self:insert(config, {
-        conceal = 'table_border',
-        start_row = node.start_row,
-        start_col = node.start_col,
-        opts = {
-            virt_lines = lines and #lines > 0 and lines or nil,
-            virt_lines_above = false,
-        },
-        table_wrap = table_wrap,
     })
 end
 

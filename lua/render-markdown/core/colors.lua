@@ -85,11 +85,6 @@ function M.init()
         default = true,
     })
 
-    vim.api.nvim_set_hl(0, M.prefix .. 'TableCursor', {
-        reverse = true,
-        default = true,
-    })
-
     vim.api.nvim_set_hl(0, M.prefix .. 'TableEdit', {
         link = 'CursorLine',
         default = true,
@@ -112,16 +107,17 @@ end
 
 ---@private
 function M.setup_table_focus()
-    local visual = vim.api.nvim_get_hl(0, { name = 'Visual', link = false })
-    if visual and (visual.bg or visual.ctermbg) then
-        vim.api.nvim_set_hl(0, M.prefix .. 'TableFocus', {
-            bg = visual.bg,
-            ctermbg = visual.ctermbg,
+    local hint = vim.api.nvim_get_hl(0, { name = 'DiagnosticHint', link = false })
+    if hint and (hint.fg or hint.ctermfg) then
+        vim.api.nvim_set_hl(0, M.prefix .. 'TableFocusBorder', {
+            fg = hint.fg,
+            ctermfg = hint.ctermfg,
+            bold = true,
             default = true,
         })
     else
-        vim.api.nvim_set_hl(0, M.prefix .. 'TableFocus', {
-            link = 'Visual',
+        vim.api.nvim_set_hl(0, M.prefix .. 'TableFocusBorder', {
+            link = 'DiagnosticHint',
             default = true,
         })
     end

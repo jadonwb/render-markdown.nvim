@@ -7,7 +7,6 @@ local replacements = require('render-markdown.lib.replacements')
 ---@field private timer uv.uv_timer_t
 ---@field private marks render.md.Extmark[]
 ---@field private generated render.md.Extmark[]
----@field private table_wraps table<integer, render.md.Extmark>
 ---@field private table_rows table<integer, render.md.Extmark[]>
 ---@field private tables render.md.table.TableMeta[]
 ---@field private tick integer?
@@ -23,7 +22,6 @@ function Decorator.new(buf)
     self.timer = assert(compat.uv.new_timer())
     self.marks = {}
     self.generated = {}
-    self.table_wraps = {}
     self.table_rows = {}
     self.tables = {}
     self.tick = nil
@@ -52,15 +50,11 @@ end
 ---@param marks render.md.Extmark[]
 function Decorator:set(marks)
     self.marks = marks
-    self.table_wraps = {}
     self.table_rows = {}
     self.tables = {}
     local seen_tables = {} ---@type table<render.md.table.TableMeta, true>
     for _, extmark in ipairs(marks) do
         local mark = extmark:get()
-        if mark.table_wrap then
-            self.table_wraps[mark.start_row] = extmark
-        end
         if mark.table_row then
             local row_marks = self.table_rows[mark.start_row]
             if not row_marks then
@@ -77,17 +71,6 @@ function Decorator:set(marks)
     end
     self.tick = self:get_tick()
     self.n = self.n + 1
-end
-
----@param row integer
----@return render.md.Extmark?
-function Decorator:table_wrap(row)
-    return self.table_wraps[row]
-end
-
----@return table<integer, render.md.Extmark>
-function Decorator:table_wrap_map()
-    return self.table_wraps
 end
 
 ---@param row integer

@@ -15,23 +15,6 @@ M.ns = vim.api.nvim_create_namespace('render-markdown.nvim')
 ---@type table<integer, render.md.Decorator>
 M.cache = {}
 
----@private
----@type string?
-M.saved_guicursor = nil
-
----@param active boolean
-local function set_virtual_cursor_shape(active)
-    if active then
-        if not M.saved_guicursor then
-            M.saved_guicursor = vim.o.guicursor
-            vim.o.guicursor = 'n-v-c-sm:hor20,i-ci-ve:ver25,r-cr-o:hor20'
-        end
-    elseif M.saved_guicursor then
-        vim.o.guicursor = M.saved_guicursor
-        M.saved_guicursor = nil
-    end
-end
-
 ---called from state on setup
 function M.setup()
     -- clear marks and reset cache
@@ -175,7 +158,6 @@ end
 
 ---@private
 function Updater:clear()
-    set_virtual_cursor_shape(false)
     self.decorator:clear(M.ns)
     vim.api.nvim_buf_clear_namespace(self.buf, M.ns, 0, -1)
     state.on.clear({ buf = self.buf, win = self.win })
@@ -232,86 +214,6 @@ function Updater:parse(callback)
         log.buf('error', 'Fail', self.buf, 'no treesitter parser found')
         callback(nil)
     end
-end
-
----@param line render.md.mark.Line
----@param target_vcol integer
----@param cursor_hl string
----@return render.md.mark.Line
-local function highlight_virt_line(line, target_vcol, cursor_hl)
-    local result = {} ---@type render.md.mark.Line
-    local vcol = 0
-    local applied = false
-    for _, chunk in ipairs(line) do
-        local text, hl = chunk[1], chunk[2]
-        local w = str.width(text)
-        if not applied and target_vcol >= vcol and target_vcol < vcol + w then
-            local before = {}
-            local after = {}
-            local cur = vcol
-            for _, char in ipairs(str.chars(text)) do
-                local cw = str.width(char)
-                if
-                    not applied
-                    and target_vcol >= cur
-                    and target_vcol < cur + math.max(cw, 1)
-                then
-                    if #before > 0 then
-                        result[#result + 1] = { table.concat(before), hl }
-                    end
-                    result[#result + 1] = { char, cursor_hl }
-                    applied = true
-                elseif not applied then
-                    before[#before + 1] = char
-                else
-                    after[#after + 1] = char
-                end
-                cur = cur + cw
-            end
-            if #after > 0 then
-                result[#result + 1] = { table.concat(after), hl }
-            end
-        else
-            result[#result + 1] = chunk
-        end
-        vcol = vcol + w
-    end
-    return result
-end
-
----@param cell render.md.table.WrapCell
----@param cur_col integer
----@return integer?, integer?
-local function find_virtual_cursor(cell, cur_col)
-    if cur_col < cell.overflow_start or cur_col >= cell.overflow_end then
-        return nil, nil
-    end
-    local prev_frag = nil ---@type render.md.table.WrapFragment?
-    local prev_end_vcol = nil ---@type integer?
-    for _, frag in ipairs(cell.fragments) do
-        local vcol = frag.vcol_offset
-        local frag_first_col = nil ---@type integer?
-        for _, unit in ipairs(frag.units) do
-            if unit.start_col and unit.end_col and not unit.inline then
-                if not frag_first_col then
-                    frag_first_col = unit.start_col
-                end
-                if cur_col >= unit.start_col and cur_col < unit.end_col then
-                    return frag.virt_line_idx, vcol
-                end
-            end
-            vcol = vcol + unit.width
-        end
-        if frag_first_col and cur_col < frag_first_col then
-            return frag.virt_line_idx, frag.vcol_offset
-        end
-        prev_frag = frag
-        prev_end_vcol = vcol
-    end
-    if prev_frag and prev_end_vcol then
-        return prev_frag.virt_line_idx, prev_end_vcol
-    end
-    return nil, nil
 end
 
 ---@param hl render.md.mark.Hl
@@ -382,7 +284,6 @@ function Updater:display()
         return self:hide(extmark, range)
     end)
     self:update_table_focus()
-    self:update_table_cursor()
     state.on.render({ buf = self.buf, win = self.win })
 end
 
@@ -450,6 +351,7 @@ local function highlight_search_on_line(line, re, cols, cur_col_idx, cur_hl)
     return out, matched
 end
 
+---@param mode string
 ---@return vim.regex?, string?, boolean
 local function active_search_regex(mode)
     local pat = nil ---@type string?
@@ -472,11 +374,28 @@ local function active_search_regex(mode)
     if not pat then
         return nil, nil, false
     end
-    local ok, re = pcall(vim.regex, pat)
+    local effective = pat
+    if
+        vim.o.ignorecase
+        and not pat:find('\\[cC]')
+        and not (vim.o.smartcase and pat:find('%u'))
+    then
+        effective = '\\c' .. pat
+    end
+    local ok, re = pcall(vim.regex, effective)
     if not ok or not re then
         return nil, nil, false
     end
     return re, pat, is_inc
+end
+
+---@param line render.md.mark.Line
+---@param col_meta render.md.table.MetaCol
+---@param hl string
+---@return render.md.mark.Line
+local function highlight_side_borders(line, col_meta, hl)
+    local out = highlight_span(line, col_meta.box_start - 1, col_meta.box_start, hl)
+    return highlight_span(out, col_meta.box_end, col_meta.box_end + 1, hl)
 end
 
 ---@private
@@ -498,35 +417,93 @@ function Updater:update_table_focus()
     local sp_tag = search_pos and (('%d:%d'):format(search_pos[1], search_pos[2]))
         or ''
 
+    -- Locate active table metadata + row index so we can color all 4 borders
+    -- (top, bottom, left, right) of the focused cell without background fill.
+    local active_tm = nil ---@type render.md.table.TableMeta?
+    local active_ri = nil ---@type integer?
+    local active_col_meta = nil ---@type render.md.table.MetaCol?
+    local top_border_lnum = nil ---@type integer?
+    local prev_grid_lnum = nil ---@type integer?
+    local delim_border_lnum = nil ---@type integer?
+    if active then
+        local am = row_map[active.lnum]
+        if am and #am > 0 and am[1]:get().table_row then
+            local tm = am[1]:get().table_row.table_meta
+            active_tm = tm
+            active_col_meta = tm.cols[active.col]
+            for ri, r in ipairs(tm.rows) do
+                if r.lnum == active.lnum then
+                    active_ri = ri
+                    break
+                end
+            end
+            if active_ri == 1 then
+                top_border_lnum = active.lnum
+                delim_border_lnum = tm.delim_row
+            elseif active_ri == 2 then
+                delim_border_lnum = tm.delim_row
+            elseif active_ri and active_ri > 2 then
+                prev_grid_lnum = tm.rows[active_ri - 1].lnum
+            end
+        end
+    end
+
+    local border_hl = 'RenderMarkdownTableFocusBorder'
+    local focus_tag = active and (('%d:%d'):format(active.lnum, active.col)) or ''
+
     for row_lnum, extmarks in pairs(row_map) do
         local is_active_row = active ~= nil and active.lnum == row_lnum
+        local is_prev_grid = prev_grid_lnum ~= nil and row_lnum == prev_grid_lnum
+        local is_delim_row = delim_border_lnum ~= nil and row_lnum == delim_border_lnum
         local cur_col_idx = nil ---@type integer?
         if is_active_row and active and (search_pos or is_inc) then
             cur_col_idx = active.col
         end
-        if is_active_row or re then
-            local key = ('%d:%d|%s|%s'):format(
-                is_active_row and row_lnum or -1,
-                is_active_row and active.col or 0,
-                search_tag,
-                sp_tag
-            )
+
+        if is_active_row or is_prev_grid or is_delim_row or re then
+            local key = ('%s|%s|%s'):format(focus_tag, search_tag, sp_tag)
             for _, extmark in ipairs(extmarks) do
                 local mark = extmark:get()
                 local meta = mark.table_row
                 if meta then
                     local cols = meta.table_meta.cols
-                    local col_meta = is_active_row and active and cols[active.col]
-                        or nil
-                    if meta.kind == 'first' and mark.opts.virt_text then
+                    if meta.kind == 'delim' and mark.opts.virt_text then
+                        if is_delim_row and active_col_meta and active_tm then
+                            local off = active_tm.prefix_w or 0
+                            local s = math.max(0, active_col_meta.box_start - 1 - off)
+                            local e = math.max(s, active_col_meta.box_end + 1 - off)
+                            local updated = highlight_span(
+                                mark.opts.virt_text,
+                                s,
+                                e,
+                                border_hl
+                            )
+                            extmark:set_virt_text(M.ns, self.buf, updated, key)
+                        else
+                            extmark:reset_virt_text(M.ns, self.buf)
+                        end
+                    elseif meta.kind == 'top' and mark.opts.virt_lines then
+                        if top_border_lnum == row_lnum and active_col_meta then
+                            local updated = {
+                                highlight_span(
+                                    mark.opts.virt_lines[1],
+                                    active_col_meta.box_start - 1,
+                                    active_col_meta.box_end + 1,
+                                    border_hl
+                                ),
+                            }
+                            extmark:set_virt_lines(M.ns, self.buf, updated, key)
+                        else
+                            extmark:reset_virt_lines(M.ns, self.buf)
+                        end
+                    elseif meta.kind == 'first' and mark.opts.virt_text then
                         local updated = mark.opts.virt_text
                         local changed = false
-                        if col_meta then
-                            updated = highlight_span(
+                        if is_active_row and active_col_meta then
+                            updated = highlight_side_borders(
                                 updated,
-                                col_meta.box_start,
-                                col_meta.box_end,
-                                'RenderMarkdownTableFocus'
+                                active_col_meta,
+                                border_hl
                             )
                             changed = true
                         end
@@ -551,14 +528,13 @@ function Updater:update_table_focus()
                         local updated = {} ---@type render.md.mark.Line[]
                         local changed = false
                         for i, line in ipairs(mark.opts.virt_lines) do
+                            local l = line
                             if i <= content_rest then
-                                local l = line
-                                if col_meta then
-                                    l = highlight_span(
+                                if is_active_row and active_col_meta then
+                                    l = highlight_side_borders(
                                         l,
-                                        col_meta.box_start,
-                                        col_meta.box_end,
-                                        'RenderMarkdownTableFocus'
+                                        active_col_meta,
+                                        border_hl
                                     )
                                     changed = true
                                 end
@@ -573,10 +549,19 @@ function Updater:update_table_focus()
                                     )
                                     changed = changed or sm
                                 end
-                                updated[i] = l
-                            else
-                                updated[i] = line
+                            elseif
+                                (is_active_row or is_prev_grid)
+                                and active_col_meta
+                            then
+                                l = highlight_span(
+                                    l,
+                                    active_col_meta.box_start - 1,
+                                    active_col_meta.box_end + 1,
+                                    border_hl
+                                )
+                                changed = true
                             end
+                            updated[i] = l
                         end
                         if changed then
                             extmark:set_virt_lines(M.ns, self.buf, updated, key)
@@ -591,7 +576,7 @@ function Updater:update_table_focus()
                 local mark = extmark:get()
                 local meta = mark.table_row
                 if meta then
-                    if meta.kind == 'first' then
+                    if meta.kind == 'first' or meta.kind == 'delim' then
                         extmark:reset_virt_text(M.ns, self.buf)
                     else
                         extmark:reset_virt_lines(M.ns, self.buf)
@@ -600,63 +585,6 @@ function Updater:update_table_focus()
             end
         end
     end
-end
-
----@private
-function Updater:update_table_cursor()
-    local wraps = self.decorator:table_wrap_map()
-    if not next(wraps) then
-        set_virtual_cursor_shape(false)
-        return
-    end
-    local stays_rendered = self:table_wrap_stays_rendered()
-    local cur_row, cur_col = nil, nil ---@type integer?, integer?
-    if
-        stays_rendered
-        and env.win.current() == self.win
-        and env.buf.current() == self.buf
-    then
-        local pos = vim.api.nvim_win_get_cursor(self.win)
-        cur_row, cur_col = pos[1] - 1, pos[2]
-    end
-
-    local virtual_active = false
-    for row, extmark in pairs(wraps) do
-        local mark = extmark:get()
-        local virt_lines = mark.opts.virt_lines
-        local meta = mark.table_wrap
-        if virt_lines and meta and row == cur_row and cur_col then
-            local line_idx, target_vcol = nil, nil
-            for _, cell in ipairs(meta.cells) do
-                line_idx, target_vcol = find_virtual_cursor(cell, cur_col)
-                if line_idx and target_vcol then
-                    break
-                end
-            end
-            if line_idx and target_vcol and virt_lines[line_idx] then
-                virtual_active = true
-                local updated = {} ---@type render.md.mark.Line[]
-                for i, line in ipairs(virt_lines) do
-                    if i == line_idx then
-                        updated[i] = highlight_virt_line(
-                            line,
-                            target_vcol,
-                            'RenderMarkdownTableCursor'
-                        )
-                    else
-                        updated[i] = line
-                    end
-                end
-                local key = ('%d:%d'):format(line_idx, target_vcol)
-                extmark:set_virt_lines(M.ns, self.buf, updated, key)
-            else
-                extmark:reset_virt_lines(M.ns, self.buf)
-            end
-        else
-            extmark:reset_virt_lines(M.ns, self.buf)
-        end
-    end
-    set_virtual_cursor_shape(virtual_active)
 end
 
 ---@private
@@ -706,10 +634,14 @@ function Updater:hide(extmark, range)
 
     -- interactive table rows conceal the entire raw line and render all inline
     -- content inside virt_text/virt_lines, so hide other inline marks on that row
-    -- (but keep virtual_lines like the table's top border).
+    -- (but keep virtual_lines and keep indent on delimiter rows).
     if mark.conceal ~= 'table_border' and mark.conceal ~= 'virtual_lines' then
         local row_marks = self.decorator:table_row_marks(mark.start_row)
-        if row_marks and #row_marks > 0 then
+        if
+            row_marks
+            and #row_marks > 0
+            and row_marks[1]:get().table_row.kind ~= 'delim'
+        then
             local row_extmark = row_marks[1]
             local row_mark = row_extmark:get()
             local row_show =
@@ -722,36 +654,6 @@ function Updater:hide(extmark, range)
             end
             if row_visible then
                 return true
-            end
-        end
-    end
-
-    -- inline marks inside a wrapped table cell's concealed overflow are already
-    -- rendered in virt_lines; hide them on the real line so inline virt_text
-    -- does not leak through the conceal. Keep fragment-1 inline marks visible
-    -- while the wrapped row stays rendered so column widths stay aligned.
-    if mark.conceal ~= 'table_border' then
-        local wrap_extmark = self.decorator:table_wrap(mark.start_row)
-        if wrap_extmark then
-            local wrap_mark = wrap_extmark:get()
-            local wrap_show =
-                env.mode.join(self.config.render_modes, wrap_mark.modes)
-            local wrap_visible = env.mode.is(self.mode, wrap_show)
-            if wrap_visible and wrap_extmark:overlaps(range) then
-                local ignore_tb = self.config.anti_conceal.ignore.table_border
-                wrap_visible = ignore_tb ~= nil
-                    and env.mode.is(self.mode, ignore_tb)
-            end
-            if wrap_visible and wrap_mark.table_wrap then
-                for _, cell in ipairs(wrap_mark.table_wrap.cells) do
-                    if
-                        mark.start_col >= cell.overflow_start
-                        and mark.start_col < cell.overflow_end
-                    then
-                        return true
-                    end
-                end
-                return false
             end
         end
     end
