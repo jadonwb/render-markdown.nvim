@@ -123,7 +123,7 @@ function M.open(buf, start_mode)
         width = box_w,
         height = height,
         style = 'minimal',
-        border = 'single',
+        border = { '┏', '━', '┓', '┃', '┛', '━', '┗', '┃' },
     })
     st.edit.ewin = ewin
     vim.wo[ewin].wrap = true

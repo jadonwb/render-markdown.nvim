@@ -390,12 +390,80 @@ local function active_search_regex(mode)
 end
 
 ---@param line render.md.mark.Line
+---@param start_vcol integer
+---@param end_vcol integer
+---@param hl string
+---@param edge 'top'|'bottom'|'side'
+---@return render.md.mark.Line
+local function highlight_heavy_border(line, start_vcol, end_vcol, hl, edge)
+    local result = {} ---@type render.md.mark.Line
+    local vcol = 0
+    for _, chunk in ipairs(line) do
+        local text, orig_hl = chunk[1], chunk[2]
+        local w = str.width(text)
+        local c_end = vcol + w
+        if c_end <= start_vcol or vcol >= end_vcol then
+            result[#result + 1] = chunk
+        else
+            local cur = vcol
+            local buf_text = {}
+            local buf_hl = nil ---@type render.md.mark.Hl?
+            local function flush()
+                if #buf_text > 0 then
+                    result[#result + 1] = { table.concat(buf_text), buf_hl }
+                    buf_text = {}
+                end
+            end
+            for _, char in ipairs(str.chars(text)) do
+                local cw = str.width(char)
+                local in_span = cur >= start_vcol and cur < end_vcol
+                local out_char = char
+                local ch_hl = orig_hl
+                if in_span then
+                    ch_hl = hl
+                    if edge == 'side' then
+                        out_char = '┃'
+                    elseif cur == start_vcol then
+                        out_char = edge == 'top' and '┏' or '┗'
+                    elseif cur == end_vcol - 1 then
+                        out_char = edge == 'top' and '┓' or '┛'
+                    else
+                        out_char = '━'
+                    end
+                end
+                if buf_hl ~= nil and not vim.deep_equal(buf_hl, ch_hl) then
+                    flush()
+                end
+                buf_hl = ch_hl
+                buf_text[#buf_text + 1] = out_char
+                cur = cur + cw
+            end
+            flush()
+        end
+        vcol = c_end
+    end
+    return result
+end
+
+---@param line render.md.mark.Line
 ---@param col_meta render.md.table.MetaCol
 ---@param hl string
 ---@return render.md.mark.Line
 local function highlight_side_borders(line, col_meta, hl)
-    local out = highlight_span(line, col_meta.box_start - 1, col_meta.box_start, hl)
-    return highlight_span(out, col_meta.box_end, col_meta.box_end + 1, hl)
+    local out = highlight_heavy_border(
+        line,
+        col_meta.box_start - 1,
+        col_meta.box_start,
+        hl,
+        'side'
+    )
+    return highlight_heavy_border(
+        out,
+        col_meta.box_end,
+        col_meta.box_end + 1,
+        hl,
+        'side'
+    )
 end
 
 ---@private
@@ -472,11 +540,13 @@ function Updater:update_table_focus()
                             local off = active_tm.prefix_w or 0
                             local s = math.max(0, active_col_meta.box_start - 1 - off)
                             local e = math.max(s, active_col_meta.box_end + 1 - off)
-                            local updated = highlight_span(
+                            local edge = active_ri == 1 and 'bottom' or 'top'
+                            local updated = highlight_heavy_border(
                                 mark.opts.virt_text,
                                 s,
                                 e,
-                                border_hl
+                                border_hl,
+                                edge
                             )
                             extmark:set_virt_text(M.ns, self.buf, updated, key)
                         else
@@ -485,11 +555,12 @@ function Updater:update_table_focus()
                     elseif meta.kind == 'top' and mark.opts.virt_lines then
                         if top_border_lnum == row_lnum and active_col_meta then
                             local updated = {
-                                highlight_span(
+                                highlight_heavy_border(
                                     mark.opts.virt_lines[1],
                                     active_col_meta.box_start - 1,
                                     active_col_meta.box_end + 1,
-                                    border_hl
+                                    border_hl,
+                                    'top'
                                 ),
                             }
                             extmark:set_virt_lines(M.ns, self.buf, updated, key)
@@ -553,11 +624,13 @@ function Updater:update_table_focus()
                                 (is_active_row or is_prev_grid)
                                 and active_col_meta
                             then
-                                l = highlight_span(
+                                local edge = is_prev_grid and 'top' or 'bottom'
+                                l = highlight_heavy_border(
                                     l,
                                     active_col_meta.box_start - 1,
                                     active_col_meta.box_end + 1,
-                                    border_hl
+                                    border_hl,
+                                    edge
                                 )
                                 changed = true
                             end

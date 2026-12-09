@@ -315,7 +315,8 @@ end
 
 ---@param buf integer
 ---@param suppress? boolean
-function M.exit(buf, suppress)
+---@param skip_refresh? boolean
+function M.exit(buf, suppress, skip_refresh)
     local st = M.states[buf]
     if not st or st.mode == 'inactive' then
         return
@@ -338,9 +339,11 @@ function M.exit(buf, suppress)
         end
         st.saved.modifiable = nil
     end
-    local win = M.win_for(buf)
-    if win then
-        M.refresh(buf, win)
+    if not skip_refresh then
+        local win = M.win_for(buf)
+        if win then
+            M.refresh(buf, win)
+        end
     end
 end
 
@@ -620,16 +623,15 @@ function M.search_next(buf, reverse)
         end)
     else
         -- Either outside any table or in a table outside the old viewport.
-        -- Exit table mode, jump to the match, center it, and force a render;
-        -- if the destination is an unparsed table, Updater:run() will parse
-        -- the new viewport and automatically enter table mode on the matched cell.
+        -- Exit table mode without a redundant refresh, jump & center, and let
+        -- non-forced refresh re-parse only if the new viewport wasn't covered.
         st.search_pos = nil
-        M.exit(buf, false)
+        M.exit(buf, false, true)
         vim.api.nvim_win_call(win, function()
             vim.api.nvim_win_set_cursor(win, { match[1], m_col })
             vim.cmd('normal! zz')
         end)
-        M.force_refresh(buf, win)
+        M.refresh(buf, win)
     end
 end
 
